@@ -366,7 +366,8 @@ export function PdfViewer({ data, onLoad, onPage, onError, loadingText, apiRef, 
             const tr = it.transform || [1, 0, 0, 1, 0, 0];
             const hPdf = Math.hypot(tr[2], tr[3]) || it.height || 12;
             const wPdf = it.width || Math.max(8, it.str.length * hPdf * 0.5);
-            const [x1, y1, x2, y2] = vp.convertToViewportRectangle([tr[4], tr[5], tr[4] + wPdf, tr[5] + hPdf]);
+            const [x1, y1] = vp.convertToViewportPoint(tr[4], tr[5]);
+            const [x2, y2] = vp.convertToViewportPoint(tr[4] + wPdf, tr[5] + hPdf);
             items.push({
               str: it.str,
               left: Math.max(0, Math.min(x1, x2) / vp.width),

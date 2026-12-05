@@ -215,7 +215,8 @@ test('etichette QR e apertura istantanea con lettore USB sul totem', async ({ pa
   await expect(page.getByTestId('home')).toBeVisible();
 
   // simulazione pistola barcode USB in Home
-  const token = 'TQ' + Buffer.from('d:sds/Solventi/SDS_Acetone_rev3.pdf', 'utf8').toString('hex');
+  // l'id di un documento è <id sezione>/<percorso relativo alla cartella della sezione>
+  const token = 'TQ' + Buffer.from('d:s_sds/Solventi/SDS_Acetone_rev3.pdf', 'utf8').toString('hex');
   await page.keyboard.type(token);
   await page.keyboard.press('Enter');
   await expect(page.getByTestId('reader')).toBeVisible();
