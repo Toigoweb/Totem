@@ -135,6 +135,7 @@ export function Maint() {
           <button class="btn rosso" disabled={ro} data-testid="open-emergency" onClick={() => go('emergencyAdmin')}><Icon name="avviso" />{S.emAdmin}</button>
           <button class="btn" disabled={ro} data-testid="open-intercom-admin" onClick={() => go('intercomAdmin')}><Icon name="telefono" />{S.icAdmin}</button>
           <button class="btn" disabled={ro} data-testid="open-safety-admin" onClick={() => go('safetyAdmin')}><Icon name="mappa" />{S.safetyAdmin}</button>
+          <button class="btn" disabled={ro} data-testid="open-qr-labels" onClick={() => go('qrLabels')}><Icon name="qr" />{S.qrAdmin}</button>
           <button class="btn" disabled={ro} data-testid="open-problems" onClick={() => go('problems')}><Icon name="avviso" />{S.problems}</button>
           <button class="btn" disabled={ro} data-testid="open-monitoring" onClick={() => go('monitoring')}><Icon name="sync" />{S.monitorTitle}</button>
           <button class="btn" disabled={ro} onClick={() => go('changePin')}><Icon name="lucchetto" />{S.changePin}</button>

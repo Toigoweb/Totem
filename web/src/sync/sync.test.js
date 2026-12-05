@@ -3,7 +3,8 @@ import { IDBFactory } from 'fake-indexeddb';
 import { describe, it, expect, beforeEach } from 'vitest';
 import { openDB } from './db.js';
 import { runSync, recordFailure, visibleDocuments, SyncError, CACHE_NAME, fileURL, mapURL } from './sync.js';
-import { findSdsSections } from './sds.js';
+import { findSdsSections, isValidCas } from './sds.js';
+import { submitSafetyReport, flushPendingReports } from './reports.js';
 
 // ---- simulazioni di Cache Storage e del server ----
 
@@ -116,6 +117,41 @@ describe('sync incrementale', () => {
     expect(r.removed).toBe(1);
     expect((await db.allDocs()).map((d) => d.id)).toEqual(['s_a/uno.pdf']);
     expect(await (await caches.open(CACHE_NAME)).match(fileURL(h2))).toBeUndefined();
+  });
+
+  it('scarica più PDF in parallelo e rende subito disponibili i documenti con backgroundSds', async () => {
+    const hs = [];
+    for (let i = 0; i < 6; i++) hs.push(await srv.add(`s_a/d${i}.pdf`, 's_a', `contenuto ${i}`));
+    let inFlight = 0;
+    let maxInFlight = 0;
+    const origFetch = srv.fetch;
+    const slowFetch = async (url) => {
+      if (url !== '/manifest.json') {
+        inFlight++;
+        if (inFlight > maxInFlight) maxInFlight = inFlight;
+        await new Promise((r) => setTimeout(r, 15));
+        inFlight--;
+      }
+      return origFetch(url);
+    };
+    let releaseAnalyze;
+    const gate = new Promise((r) => { releaseAnalyze = r; });
+    const r = await runSync({
+      db,
+      caches,
+      fetch: slowFetch,
+      estimate: async () => ({}),
+      backgroundSds: true,
+      analyze: async () => { await gate; return { numPages: 6, recognized: true, sections: { 4: 2 } }; },
+    });
+    expect(maxInFlight).toBeGreaterThan(1);
+    expect(maxInFlight).toBeLessThanOrEqual(4);
+    // l'indice è già committato anche se l'analisi SDS in background è ancora ferma
+    expect((await visibleDocuments(db, caches)).filter((d) => d.available)).toHaveLength(6);
+    expect(await db.getSds(hs[0])).toBeUndefined();
+    releaseAnalyze();
+    await r.sdsDone;
+    expect(await db.getSds(hs[0])).toMatchObject({ recognized: true, numPages: 6 });
   });
 });
 
@@ -242,6 +278,30 @@ describe('analisi SDS', () => {
   it('documento normale: non riconosciuto', () => {
     expect(findSdsSections(['Piano di evacuazione\nRiferimento alla sezione 4 del manuale']).recognized).toBe(false);
   });
+
+  it('estrae GHS (anche dalle frasi H secondo CLP), avvertenza, CAS validati, UFI, DPI e intestazioni estere', () => {
+    expect(isValidCas('67-64-1')).toBe(true);
+    expect(isValidCas('7664-93-9')).toBe(true);
+    expect(isValidCas('67-64-9')).toBe(false); // cifra di controllo errata
+    expect(isValidCas('2026-10-2')).toBe(false); // data, non CAS
+
+    const pages = [
+      'ABSCHNITT 1: Identificazione\nUFI: 7V40-P0H9-3004-K8M2\nSEZIONE 2: Pericoli\nAvvertenza: Pericolo\nFrasi: H225, H314, H319\n',
+      'RUBRIQUE 3: Composizione\nAcetone CAS 67-64-1 e data 2026-10-2\nSEZIONE 4: Primo soccorso\n',
+      'SECCIÓN 5: Antincendio\nSEZIONE 6: Rilascio\nSEZIONE 7: Stoccaggio\n',
+      'SEZIONE 8: Protezione individuale\nMani: indossare guanti EN 374.\nOcchi: occhiali di sicurezza.\nVie respiratorie: maschera non richiesta in condizioni normali.\n',
+      'SEZIONE 9: Proprietà\nSEZIONE 10: Reattività\n',
+    ];
+    const r = findSdsSections(pages);
+    expect(r.recognized).toBe(true);
+    expect(r.signal).toBe('pericolo');
+    expect(r.ufi).toEqual(['7V40-P0H9-3004-K8M2']);
+    expect(r.cas).toEqual(['67-64-1']);
+    expect(r.hCodes).toEqual(['H225', 'H314', 'H319']);
+    // H314 (GHS05 corrosivo) assorbe GHS07 derivante dalla sola irritazione oculare H319 (CLP art. 26)
+    expect(r.ghs).toEqual(['GHS02', 'GHS05']);
+    expect(r.ppe).toEqual(['guanti', 'occhiali']);
+  });
 });
 
 describe('planimetrie della mappa incidenti', () => {
@@ -273,5 +333,25 @@ describe('planimetrie della mappa incidenti', () => {
     srv.corrupt = h;
     srv.safety = { maps: [{ id: 'm1', name: 'S', sha256: h, type: 'image/png', size: img.byteLength, width: 1, height: 1 }], events: [] };
     await expect(sync()).rejects.toMatchObject({ code: 'integrity' });
+  });
+
+  it('accoda offline le segnalazioni di pericolo e le svuota al ritorno della rete', async () => {
+    const sent = [];
+    let offline = true;
+    const fakeFetch = async (url, init) => {
+      if (offline) throw new TypeError('offline');
+      sent.push({ url, body: JSON.parse(init.body) });
+      return new Response('{"ok":true}', { status: 201 });
+    };
+    const r1 = await submitSafetyReport(db, { mappa: 'm1', x: 0.25, y: 0.5, categoria: 'scivolamento', nota: ' olio ' }, fakeFetch);
+    expect(r1).toBe('queued');
+    expect(await db.getMeta('pendingReports')).toHaveLength(1);
+    offline = false;
+    const n = await flushPendingReports(db, fakeFetch);
+    expect(n).toBe(1);
+    expect(sent).toHaveLength(1);
+    expect(sent[0].body).toMatchObject({ mappa: 'm1', categoria: 'scivolamento', nota: 'olio' });
+    expect(sent[0].body.clientId).toMatch(/^rq_/);
+    expect(await db.getMeta('pendingReports')).toEqual([]);
   });
 });

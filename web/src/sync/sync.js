@@ -8,9 +8,10 @@
 //
 // Una sync fallita lascia l'indice com'era: nessun documento a metà, nessuna sezione vuota.
 
-import { analyzePdf } from './sds.js';
+import { analyzePdf, buildSdsRecord } from './sds.js';
 
 export const CACHE_NAME = 'totem-pdf-v1';
+export const DOWNLOAD_CONCURRENCY = 4;
 export const fileURL = (sha) => `/api/files/${sha}`;
 export const mapURL = (sha) => `/api/maps/${sha}`;
 
@@ -30,6 +31,52 @@ async function sha256Hex(buf) {
 
 function isQuota(e) {
   return e && (e.name === 'QuotaExceededError' || e.code === 22);
+}
+
+/** Esegue fn sugli elementi con al massimo concurrency promesse attive; si ferma al primo errore. */
+async function runPool(items, concurrency, fn) {
+  if (!items.length) return;
+  let i = 0;
+  let firstErr = null;
+  const n = Math.max(1, Math.min(concurrency, items.length));
+  await Promise.all(
+    Array.from({ length: n }, async () => {
+      while (!firstErr && i < items.length) {
+        const item = items[i++];
+        try {
+          await fn(item);
+        } catch (e) {
+          if (!firstErr) firstErr = e;
+        }
+      }
+    }),
+  );
+  if (firstErr) throw firstErr;
+}
+
+let sdsQueue = Promise.resolve();
+
+/** Analizza in sequenza i PDF in cache non ancora presenti (o privi dei campi GHS) nello store SDS. */
+export function analyzeMissingSds({ db, caches = globalThis.caches, shas, analyze = analyzePdf }) {
+  const job = async () => {
+    const cache = await caches.open(CACHE_NAME);
+    const known = new Set((await db.allSds()).filter((s) => Array.isArray(s.ghs)).map((s) => s.sha256));
+    for (const sha of shas) {
+      if (known.has(sha)) continue;
+      const existing = await db.getSds(sha);
+      if (existing && Array.isArray(existing.ghs)) {
+        known.add(sha);
+        continue;
+      }
+      const hit = await cache.match(fileURL(sha));
+      if (!hit) continue;
+      const a = await analyze(await hit.arrayBuffer());
+      await db.putSds(buildSdsRecord(sha, a));
+      known.add(sha);
+    }
+  };
+  sdsQueue = sdsQueue.then(job, job).catch(() => {});
+  return sdsQueue;
 }
 
 /**
@@ -105,12 +152,12 @@ export async function runSync(o) {
     }
   }
 
-  // 3. download con verifica
-  const sdsRecords = [];
+  // 3. download parallelo con verifica SHA-256
+  const concurrency = o.concurrency || DOWNLOAD_CONCURRENCY;
   let bytesDone = 0;
   let done = 0;
   progress({ phase: 'download', done, total: missing.length, bytesDone, bytesTotal });
-  for (const sha of missing) {
+  await runPool(missing, concurrency, async (sha) => {
     let r;
     try {
       r = await doFetch(fileURL(sha), { credentials: 'same-origin', cache: 'no-store' });
@@ -132,15 +179,12 @@ export async function runSync(o) {
       if (isQuota(e)) throw new SyncError('space', 'spazio esaurito durante il download', { needed: bytesTotal - bytesDone });
       throw new SyncError('storage', 'scrittura nella cache non riuscita');
     }
-    // analisi SDS una volta sola, al download
-    const a = await analyze(buf);
-    sdsRecords.push({ sha256: sha, numPages: a.numPages || 0, recognized: !!a.recognized, sections: a.sections || {} });
     bytesDone += buf.byteLength;
     done++;
     progress({ phase: 'download', done, total: missing.length, bytesDone, bytesTotal });
-  }
+  });
 
-  for (const m of mapMissing) {
+  await runPool(mapMissing, concurrency, async (m) => {
     let r;
     try {
       r = await doFetch(mapURL(m.sha256), { credentials: 'same-origin', cache: 'no-store' });
@@ -158,18 +202,9 @@ export async function runSync(o) {
       throw new SyncError('storage', 'scrittura nella cache non riuscita');
     }
     bytesDone += buf.byteLength;
-  }
+  });
 
-  // documenti già in cache ma senza analisi (es. dopo un aggiornamento dell'app)
-  const known = new Set((await db.allSds()).map((s) => s.sha256));
-  for (const sha of shas) {
-    if (known.has(sha) || sdsRecords.some((r) => r.sha256 === sha)) continue;
-    const hit = await cache.match(fileURL(sha));
-    const a = await analyze(await hit.arrayBuffer());
-    sdsRecords.push({ sha256: sha, numPages: a.numPages || 0, recognized: !!a.recognized, sections: a.sections || {} });
-  }
-
-  // 4. commit atomico dell'indice
+  // 4. commit atomico immediato dell'indice (i documenti sono subito apribili)
   let added = 0;
   let updated = 0;
   const remoteIds = new Set();
@@ -185,7 +220,7 @@ export async function runSync(o) {
   const log = ((await db.getMeta('syncLog')) || []).slice(0, 9);
   await db.commit({
     docs: remote.documents,
-    sds: sdsRecords,
+    sds: [],
     keepSds: new Set(shas),
     meta: {
       manifest: { version: remote.version, hash: remote.hash, generatedAt: remote.generatedAt },
@@ -215,8 +250,15 @@ export async function runSync(o) {
     const path = new URL(k.url, 'http://x').pathname;
     if (!keep.has(path)) await cache.delete(k);
   }
+
+  // 6. analisi SDS: in background nell'app (non ritarda la disponibilità dei PDF)
+  const sdsDone = analyzeMissingSds({ db, caches: cachesApi, shas, analyze });
+  if (!o.backgroundSds) await sdsDone;
+
   progress({ phase: 'done', done, total: missing.length, bytesDone, bytesTotal });
-  return { ...entry, version: remote.version, downloaded: missing.length, bytes: bytesDone };
+  const result = { ...entry, version: remote.version, downloaded: missing.length, bytes: bytesDone };
+  Object.defineProperty(result, 'sdsDone', { value: sdsDone });
+  return result;
 }
 
 /** Registra un tentativo fallito senza toccare l'indice. */

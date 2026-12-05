@@ -53,8 +53,13 @@ function wrap(db) {
     async getSds(sha) {
       return req(db.transaction('sds').objectStore('sds').get(sha));
     },
+    async putSds(rec) {
+      const tx = db.transaction('sds', 'readwrite');
+      tx.objectStore('sds').put(rec);
+      return done(tx);
+    },
     // commit sostituisce l'indice in un'unica transazione: o tutto o niente.
-    async commit({ docs, meta, sds, keepSds }) {
+    async commit({ docs, meta, sds = [], keepSds }) {
       const tx = db.transaction(['docs', 'meta', 'sds'], 'readwrite');
       const d = tx.objectStore('docs');
       d.clear();

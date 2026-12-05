@@ -131,3 +131,33 @@ func TestStartDate(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestReportsLifecycle(t *testing.T) {
+	st, _ := open(t)
+	m, err := st.AddMap("Reparto A", pngOf(300, 200))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.AddReport(Report{Mappa: m.ID, X: 0.5, Y: 0.5, Categoria: "inesistente"}); field(err) != "categoria" {
+		t.Fatal(err)
+	}
+	rep, err := st.AddReport(Report{ClientID: "c-1", Mappa: m.ID, X: 0.3, Y: 0.4, Categoria: CatSlip, Nota: " olio a terra "})
+	if err != nil || rep.ID == "" || rep.Nota != "olio a terra" || rep.Data != "2026-10-24" {
+		t.Fatal(rep, err)
+	}
+	// idempotenza per coda offline: stesso ClientID non duplica la segnalazione
+	dup, err := st.AddReport(Report{ClientID: "c-1", Mappa: m.ID, X: 0.3, Y: 0.4, Categoria: CatSlip, Nota: "olio a terra"})
+	if err != nil || dup.ID != rep.ID || len(st.Get().Segnalazioni) != 1 {
+		t.Fatal(dup, err)
+	}
+	// approvazione: crea evento e svuota la segnalazione
+	ev, err := st.ApproveReport(rep.ID, Event{Tipo: TypeNearMiss, Nota: "olio assorbito"})
+	if err != nil || ev.Mappa != m.ID || ev.Nota != "olio assorbito" || len(st.Get().Segnalazioni) != 0 || len(st.Get().Eventi) != 1 {
+		t.Fatal(ev, err)
+	}
+	// scarto
+	rep2, _ := st.AddReport(Report{Mappa: m.ID, X: 0.7, Y: 0.2, Categoria: CatObstacle})
+	if err := st.DeleteReport(rep2.ID); err != nil || len(st.Get().Segnalazioni) != 0 {
+		t.Fatal(err)
+	}
+}

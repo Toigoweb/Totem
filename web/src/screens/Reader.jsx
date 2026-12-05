@@ -1,12 +1,15 @@
 import { useEffect, useRef, useState } from 'preact/hooks';
 import { Icon } from '../components/Icon.jsx';
 import { TopBar, RevBadge } from '../components/TopBar.jsx';
+import { GhsDiamond, PpeBadge } from '../components/HazardBadges.jsx';
+import { TouchKeyboard, useTouchKeyboard } from '../components/TouchKeyboard.jsx';
 import { PdfViewer } from '../viewer/PdfViewer.jsx';
 import { S } from '../strings.js';
-import { app, getDB } from '../app.js';
+import { app, getDB, setSdsRecord } from '../app.js';
 import { useStore } from '../store.js';
 import { fmtDate } from '../format.js';
 import { CACHE_NAME, fileURL } from '../sync/sync.js';
+import { analyzePdf, buildSdsRecord } from '../sync/sds.js';
 
 const QUICK = [
   { n: 4, icon: 'croce', label: 'firstAid', cls: 'ps' },
@@ -23,6 +26,12 @@ export function Reader({ id }) {
   const [failed, setFailed] = useState(false);
   const [numPages, setNumPages] = useState(0);
   const [page, setPage] = useState(1);
+  const [findOpen, setFindOpen] = useState(false);
+  const [findQuery, setFindQuery] = useState('');
+  const [matchCount, setMatchCount] = useState(0);
+  const [matchIdx, setMatchIdx] = useState(0);
+  const kb = useTouchKeyboard(s.role);
+  const findInput = useRef(null);
   const viewer = useRef(null);
   const sha = doc && doc.sha256;
 
@@ -31,6 +40,10 @@ export function Reader({ id }) {
     let alive = true;
     setBuf(null);
     setFailed(false);
+    setFindOpen(false);
+    setFindQuery('');
+    setMatchCount(0);
+    setMatchIdx(0);
     if (!sha) return;
     (async () => {
       try {
@@ -42,6 +55,14 @@ export function Reader({ id }) {
         if (alive) {
           setSds(rec || null);
           setBuf(b);
+        }
+        // se l'analisi SDS non è ancora presente (o risale a prima dei campi GHS), si calcola al volo
+        if ((!rec || !Array.isArray(rec.ghs)) && alive) {
+          const a = await analyzePdf(b);
+          const fresh = buildSdsRecord(sha, a);
+          getDB().putSds(fresh).catch(() => {});
+          setSdsRecord(fresh);
+          if (alive) setSds(fresh);
         }
       } catch {
         if (alive) setFailed(true);
@@ -80,10 +101,39 @@ export function Reader({ id }) {
   const recognized = sds && sds.recognized;
   const map = (recognized && sds.sections) || {};
   const quick = QUICK.filter((q) => map[q.n]);
+  const ghs = (recognized && sds.ghs) || [];
+  const signal = (recognized && sds.signal) || '';
+  const hCodes = (recognized && sds.hCodes) || [];
+  const ppe = (recognized && sds.ppe) || [];
+  const cas = (recognized && sds.cas) || [];
+  const ufi = (recognized && sds.ufi) || [];
+  const hasHazards = ghs.length > 0 || !!signal || hCodes.length > 0 || ppe.length > 0 || cas.length > 0 || ufi.length > 0;
   // sezione corrente: la prima che inizia nella pagina visibile, altrimenti l'ultima iniziata prima
   let curSec = 0;
   for (let n = 1; n <= 16; n++) if (map[n] && map[n] < page) curSec = n;
   for (let n = 16; n >= 1; n--) if (map[n] === page) curSec = n;
+
+  const toggleFind = () => {
+    setFindOpen((prev) => {
+      const next = !prev;
+      if (!next) {
+        setFindQuery('');
+        setMatchCount(0);
+        setMatchIdx(0);
+      } else {
+        setTimeout(() => findInput.current && findInput.current.focus(), 0);
+      }
+      return next;
+    });
+  };
+  const onFindInput = (val) => {
+    setFindQuery(val);
+    setMatchIdx(0);
+  };
+  const stepMatch = (delta) => {
+    if (!matchCount) return;
+    setMatchIdx((i) => (i + delta + matchCount) % matchCount);
+  };
 
   return (
     <div class="screen" data-testid="reader">
@@ -92,6 +142,37 @@ export function Reader({ id }) {
         <aside class="pannello" data-testid="panel">
           {recognized ? (
             <>
+              {hasHazards && (
+                <div class="sds-box" data-testid="sds-hazards">
+                  <div class="sds-head">
+                    <h2 class="blocco-tit">{S.hazardsTitle}</h2>
+                    {signal && <span class={`badge sds-sig ${signal}`}>{S.signalWords[signal]}</span>}
+                  </div>
+                  {ghs.length > 0 && (
+                    <div class="ghs-lista">
+                      {ghs.map((g) => (
+                        <span key={g} class="ghs-voce"><GhsDiamond code={g} /><span>{S.ghsNames[g]}</span></span>
+                      ))}
+                    </div>
+                  )}
+                  {hCodes.length > 0 && (
+                    <div class="h-lista" data-testid="sds-hcodes">
+                      {hCodes.slice(0, 8).map((h) => <span key={h} class="h-cod">{h}</span>)}
+                    </div>
+                  )}
+                  {ppe.length > 0 && (
+                    <div class="dpi-lista">
+                      {ppe.map((k) => <PpeBadge key={k} kind={k} onClick={map[8] ? () => viewer.current && viewer.current.goTo(map[8]) : undefined} />)}
+                    </div>
+                  )}
+                  {(ufi.length > 0 || cas.length > 0) && (
+                    <div class="sds-codici">
+                      {ufi[0] && <div><b>UFI:</b> {ufi[0]}</div>}
+                      {cas.length > 0 && <div><b>CAS:</b> {cas.slice(0, 3).join(', ')}</div>}
+                    </div>
+                  )}
+                </div>
+              )}
               {quick.length > 0 && (
                 <>
                   <h2 class="blocco-tit">{S.quickAccess}</h2>
@@ -141,16 +222,44 @@ export function Reader({ id }) {
         {failed ? (
           <div class="vista"><div class="msg">{S.docUnavailable}</div></div>
         ) : buf ? (
-          <PdfViewer data={buf} apiRef={viewer} loadingText={S.loadingDoc} onLoad={setNumPages} onPage={setPage} onError={() => setFailed(true)} />
+          <PdfViewer data={buf} apiRef={viewer} loadingText={S.loadingDoc} onLoad={setNumPages} onPage={setPage}
+            onError={() => setFailed(true)} findQuery={findOpen ? findQuery : ''} activeMatch={matchIdx} onMatches={setMatchCount} />
         ) : (
           <div class="vista"><div class="msg">{S.loadingDoc}</div></div>
         )}
       </div>
+      {findOpen && (
+        <div class="trova-pdf" data-testid="pdf-find-bar">
+          <label class="filtro">
+            <Icon name="cerca" />
+            <input ref={findInput} type="search" value={findQuery} onInput={(e) => onFindInput(e.currentTarget.value)}
+              onPointerDown={kb.onTouchInput} inputMode={kb.open ? 'none' : undefined}
+              onKeyDown={(e) => e.key === 'Enter' && stepMatch(e.shiftKey ? -1 : 1)}
+              placeholder={S.findPlaceholder} aria-label={S.findPlaceholder} autocomplete="off" spellcheck={false} data-testid="pdf-find-input" />
+          </label>
+          <button type="button" class="btn kb-btn" aria-pressed={kb.open ? 'true' : 'false'} onClick={kb.toggle}>
+            <Icon name="tastiera" />{S.keyboard}
+          </button>
+          <span class="trova-conta" data-testid="pdf-find-count">
+            {findQuery.trim() ? (matchCount ? S.findCount(matchIdx + 1, matchCount) : S.findNone) : ''}
+          </span>
+          <button type="button" class="btn" aria-label={S.findPrev} disabled={!matchCount} data-testid="pdf-find-prev" onClick={() => stepMatch(-1)}>
+            <Icon name="su" />
+          </button>
+          <button type="button" class="btn" aria-label={S.findNext} disabled={!matchCount} data-testid="pdf-find-next" onClick={() => stepMatch(1)}>
+            <Icon name="giu" />
+          </button>
+          <button type="button" class="btn" aria-label={S.close} onClick={toggleFind}><Icon name="x" /></button>
+        </div>
+      )}
       <div class="barra-inf">
         <div class="gr">
           <button class="btn" aria-label={S.zoomOut} title={S.zoomOut} onClick={() => viewer.current && viewer.current.zoomOut()}><Icon name="meno" /></button>
           <button class="btn" aria-label={S.zoomIn} title={S.zoomIn} onClick={() => viewer.current && viewer.current.zoomIn()}><Icon name="piu" /></button>
           <button class="btn" onClick={() => viewer.current && viewer.current.fit()}><Icon name="adatta" />{S.fit}</button>
+          <button type="button" class="btn kb-btn" aria-pressed={findOpen ? 'true' : 'false'} data-testid="pdf-find-open" onClick={toggleFind}>
+            <Icon name="cerca" />{S.findInDoc}
+          </button>
         </div>
         <div class="gr">
           <button class="btn" aria-label={S.prevPage} disabled={page <= 1} onClick={() => viewer.current && viewer.current.prev()}><Icon name="indietro" /></button>
@@ -158,6 +267,7 @@ export function Reader({ id }) {
           <button class="btn" aria-label={S.nextPage} disabled={!numPages || page >= numPages} onClick={() => viewer.current && viewer.current.next()}><Icon name="avanti" /></button>
         </div>
       </div>
+      {findOpen && kb.open && <TouchKeyboard value={findQuery} onChange={onFindInput} onClose={kb.close} />}
     </div>
   );
 }

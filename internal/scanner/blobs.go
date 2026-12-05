@@ -107,6 +107,10 @@ func (b *BlobStore) Ingest(r io.Reader, expectSize, maxBytes int64) (sha string,
 		return "", err
 	}
 	if err := os.Rename(tmp, dst); err != nil {
+		if b.Has(sha) {
+			_ = os.Remove(tmp)
+			return sha, nil
+		}
 		return "", fmt.Errorf("rename blob: %w", err)
 	}
 	return sha, nil

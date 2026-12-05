@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -25,7 +26,7 @@ type env struct {
 	data    string
 	shares  map[string]string // percorso UNC → cartella locale
 	offline map[string]bool
-	opens   int
+	opens   atomic.Int64
 	cfg     *config.Store
 	cipher  *config.Cipher
 	sc      *Scanner
@@ -69,11 +70,11 @@ func (e *env) start() {
 
 type countingSource struct {
 	smbsrc.DirSource
-	n *int
+	n *atomic.Int64
 }
 
 func (c *countingSource) Open(ctx context.Context, rel string) (io.ReadCloser, error) {
-	*c.n++
+	c.n.Add(1)
 	return c.DirSource.Open(ctx, rel)
 }
 
@@ -161,9 +162,9 @@ func TestStabilityAndAccept(t *testing.T) {
 		}
 	}
 	// scansione senza modifiche: nessuna rilettura, nessuna nuova versione
-	opens := e.opens
+	opens := e.opens.Load()
 	e.scan()
-	if e.opens != opens {
+	if e.opens.Load() != opens {
 		t.Fatal("file riletto senza modifiche di dimensione o data")
 	}
 	if e.manifest().Version != m.Version {
@@ -207,9 +208,9 @@ func TestCorruptKeepsPrevious(t *testing.T) {
 		t.Fatal("la versione precedente valida non è stata mantenuta")
 	}
 	// lo scarto non si ripete a ogni scansione
-	opens := e.opens
+	opens := e.opens.Load()
 	e.scan()
-	if e.opens != opens {
+	if e.opens.Load() != opens {
 		t.Fatal("file corrotto riletto a ogni scansione")
 	}
 	recent := e.sc.o.Log.Recent()
@@ -264,12 +265,53 @@ func TestUpdateRemoveAndGC(t *testing.T) {
 	if e.doc("s_a/b.pdf") != nil {
 		t.Fatal("file rimosso ancora nel manifest")
 	}
+	// anche dopo una seconda modifica ravvicinata il vecchio blob resta servibile nella finestra di conservazione
+	if _, ok := e.sc.BlobPath(old.SHA256); !ok {
+		t.Fatal("blob eliminato prima della scadenza di conservazione")
+	}
+	// scaduta la finestra di conservazione (60m), anche senza nuove modifiche il GC libera il disco
+	e.now = e.now.Add(61 * time.Minute)
+	e.scan()
 	if e.sc.blobs.Has(old.SHA256) {
-		t.Fatal("blob non più referenziato non eliminato")
+		t.Fatal("blob non più referenziato non eliminato dopo la scadenza")
+	}
+	if _, ok := e.sc.BlobPath(old.SHA256); ok {
+		t.Fatal("blob scaduto ancora servibile")
 	}
 	r := e.sc.o.Log.Recent()
 	if r[0].Removed != 1 || r[1].Updated != 1 {
 		t.Fatalf("%+v", r[:2])
+	}
+}
+
+func TestParallelSectionsScan(t *testing.T) {
+	e := newEnv(t)
+	da := e.addSection("s_a", `\\srv\a`, false)
+	db := e.addSection("s_b", `\\srv\b`, false)
+	e.write(da, "a.pdf", pdf("a"), t0)
+	e.write(db, "b.pdf", pdf("b"), t0)
+
+	var active, maxActive atomic.Int32
+	orig := e.sc.o.Connect
+	e.sc.o.Connect = func(ctx context.Context, tgt smbsrc.Target) (smbsrc.Source, error) {
+		cur := active.Add(1)
+		for {
+			m := maxActive.Load()
+			if cur <= m || maxActive.CompareAndSwap(m, cur) {
+				break
+			}
+		}
+		time.Sleep(40 * time.Millisecond)
+		active.Add(-1)
+		return orig(ctx, tgt)
+	}
+	e.scan()
+	e.scan()
+	if maxActive.Load() < 2 {
+		t.Fatalf("le sezioni non sono state scandite in parallelo (maxActive=%d)", maxActive.Load())
+	}
+	if e.doc("s_a/a.pdf") == nil || e.doc("s_b/b.pdf") == nil {
+		t.Fatal("documenti non pubblicati dopo la scansione parallela")
 	}
 }
 
@@ -355,9 +397,9 @@ func TestRestartAndLostIndex(t *testing.T) {
 
 	// riavvio normale: stesso manifest, nessuna rilettura
 	e.start()
-	opens := e.opens
+	opens := e.opens.Load()
 	e.scan()
-	if e.manifest().Hash != m.Hash || e.opens != opens {
+	if e.manifest().Hash != m.Hash || e.opens.Load() != opens {
 		t.Fatal("riavvio ha cambiato il manifest")
 	}
 	// index.json perso: i documenti restano pubblicati

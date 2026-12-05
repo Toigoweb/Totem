@@ -1,11 +1,91 @@
 import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { Icon } from '../components/Icon.jsx';
 import { TopBar } from '../components/TopBar.jsx';
+import { TouchKeyboard, useTouchKeyboard } from '../components/TouchKeyboard.jsx';
 import { S } from '../strings.js';
-import { app, localDay } from '../app.js';
+import { app, getDB, localDay, setToast } from '../app.js';
 import { useStore } from '../store.js';
 import { CACHE_NAME, mapURL } from '../sync/sync.js';
+import { submitSafetyReport } from '../sync/reports.js';
 import { EVENT_TYPES, PERIODS, filterEvents, countByType, daysWithoutInjury, drawHeat } from '../heatmap.js';
+
+const REPORT_CATS = [
+  { id: 'scivolamento', icon: 'flacone' },
+  { id: 'ostacolo', icon: 'uscita' },
+  { id: 'protezione', icon: 'scudo' },
+  { id: 'quasi', icon: 'avviso' },
+];
+
+function ReportDialog({ mapId, point, role, onClose }) {
+  const [cat, setCat] = useState('');
+  const [nota, setNota] = useState('');
+  const [err, setErr] = useState(null);
+  const [busy, setBusy] = useState(false);
+  const kb = useTouchKeyboard(role);
+
+  const send = async () => {
+    if (!cat) {
+      setErr(S.reportCatRequired);
+      return;
+    }
+    setBusy(true);
+    setErr(null);
+    const res = await submitSafetyReport(getDB(), {
+      mappa: mapId,
+      x: point.x,
+      y: point.y,
+      data: localDay(),
+      categoria: cat,
+      nota,
+    });
+    setBusy(false);
+    if (res === 'invalid') {
+      setErr(S.genericErr);
+      return;
+    }
+    onClose();
+    setToast(res === 'sent' ? S.reportSent : S.reportQueued);
+  };
+
+  return (
+    <div class="velo">
+      <div class="dialogo info" role="dialog" aria-modal="true" aria-labelledby="dlg-rep" data-testid="report-dialog">
+        <h2 id="dlg-rep">{S.reportTitle}</h2>
+        <p class="piccolo">{S.reportAnon}</p>
+        <div class="campo">
+          <span class="lab">{S.reportCatLabel}</span>
+          <div class="rep-griglia" role="group" aria-label={S.reportCatLabel}>
+            {REPORT_CATS.map((c) => (
+              <button key={c.id} type="button" class="rep-cat" data-cat={c.id} data-testid={`report-cat-${c.id}`}
+                aria-pressed={cat === c.id ? 'true' : 'false'} onClick={() => setCat(c.id)}>
+                <Icon name={c.icon} /><span>{S.reportCats[c.id]}</span>
+              </button>
+            ))}
+          </div>
+        </div>
+        <div class="campo">
+          <div class="sds-head">
+            <label for="rep-nota">{S.reportNote}</label>
+            <button type="button" class="btn kb-btn" aria-pressed={kb.open ? 'true' : 'false'} onClick={kb.toggle}>
+              <Icon name="tastiera" />{S.keyboard}
+            </button>
+          </div>
+          <input id="rep-nota" type="text" class="input" maxLength={200} value={nota}
+            onInput={(e) => setNota(e.currentTarget.value)} onPointerDown={kb.onTouchInput}
+            inputMode={kb.open ? 'none' : undefined} autocomplete="off" data-testid="report-note" />
+        </div>
+        {kb.open && <TouchKeyboard value={nota} onChange={(v) => setNota(v.slice(0, 200))} onClose={kb.close} />}
+        {err && <div class="banner rosso"><Icon name="errore" /><div>{err}</div></div>}
+        <div class="azioni">
+          <button type="button" class="btn primario" disabled={busy} data-testid="report-submit" onClick={send}>
+            <Icon name="spunta" />{S.reportSend}
+          </button>
+          <button type="button" class="btn" onClick={onClose}>{S.cancel}</button>
+        </div>
+      </div>
+    </div>
+  );
+}
 
 const clamp = (v) => Math.min(1, Math.max(0, v));
 
@@ -81,6 +161,7 @@ export function SafetyMap() {
   const [period, setPeriod] = useState('12m');
   const [types, setTypes] = useState(EVENT_TYPES);
   const [points, setPoints] = useState(false);
+  const [reportStep, setReportStep] = useState(null); // null | 'pick' | { x, y }
   const map = maps.find((m) => m.id === mapId) || maps[0];
   const today = localDay();
   const events = useMemo(() => (map ? filterEvents(sf.events, { map: map.id, period, types, today }) : []), [sf, map && map.id, period, types, today]);
@@ -104,7 +185,15 @@ export function SafetyMap() {
                   ))}
                 </div>
               )}
-              <MapView map={map} src={src} heat={events} markers={points ? events : []} />
+              {reportStep === 'pick' && (
+                <div class="banner" role="status" data-testid="report-pick-banner">
+                  <Icon name="avviso" />
+                  <div style={{ flex: 1 }}><strong>{S.reportPickPoint}</strong></div>
+                  <button type="button" class="btn" onClick={() => setReportStep(null)}>{S.cancel}</button>
+                </div>
+              )}
+              <MapView map={map} src={src} heat={events} markers={points ? events : []}
+                onPick={reportStep === 'pick' ? (p) => setReportStep(p) : undefined} />
               <div class="legenda" aria-hidden="true"><span>{S.heatLess}</span><span class="scala" /><span>{S.heatMore}</span></div>
             </div>
             <div class="sic-lato">
@@ -131,11 +220,17 @@ export function SafetyMap() {
                 <input type="checkbox" checked={points} onChange={(e) => setPoints(e.currentTarget.checked)} data-testid="show-points" />
                 {S.showPoints}
               </label>
+              <button type="button" class="btn primario" data-testid="report-open" onClick={() => setReportStep('pick')}>
+                <Icon name="avviso" />{S.reportBtn}
+              </button>
               <p class="piccolo">{S.safetyHelpQuasi}</p>
             </div>
           </div>
         )}
       </div>
+      {reportStep && typeof reportStep === 'object' && map && (
+        <ReportDialog mapId={map.id} point={reportStep} role={s.role} onClose={() => setReportStep(null)} />
+      )}
     </div>
   );
 }

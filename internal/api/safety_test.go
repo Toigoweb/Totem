@@ -92,7 +92,34 @@ func TestSafetyMap(t *testing.T) {
 		t.Fatal(string(r.raw))
 	}
 
-	// planimetria riservata a un altro reparto: il totem non la vede più
+	// segnalazione anonima dal totem: non entra nel manifest finché non è approvata in manutenzione
+	rep := h.do(c, "POST", "/api/safety/reports", map[string]any{
+		"clientId": "offline-1", "mappa": mapID, "x": 0.6, "y": 0.4, "categoria": "scivolamento", "nota": "perdita olio vicino pressa",
+	})
+	if rep.code != 201 {
+		t.Fatal(string(rep.raw))
+	}
+	repID := rep.body["id"].(string)
+	// finché è in attesa non cambia il numero di eventi nel manifest e la nota non esce
+	mPending := manifestOf(t, h, c)
+	if len(mPending["safety"].(map[string]any)["events"].([]any)) != 2 {
+		t.Fatal("segnalazione non approvata finita nel manifest")
+	}
+	rawPending, _ := json.Marshal(mPending)
+	if strings.Contains(string(rawPending), "pressa") {
+		t.Fatal("nota segnalazione nel manifest")
+	}
+	if r := M("GET", "/api/maint/safety", nil); len(r.body["segnalazioni"].([]any)) != 1 {
+		t.Fatal(string(r.raw))
+	}
+	if r := M("POST", "/api/maint/safety/reports/"+repID+"/approve", map[string]any{"tipo": "quasi", "nota": "perdita olio risolta"}); r.code != 201 {
+		t.Fatal(string(r.raw))
+	}
+	if len(manifestOf(t, h, c)["safety"].(map[string]any)["events"].([]any)) != 3 {
+		t.Fatal("segnalazione approvata non comparsa negli eventi")
+	}
+
+	// planimetria riservata a un altro reparto: il totem non la vede più e non può inviarvi segnalazioni
 	h.cfg.Update(func(cfg *config.Config) error {
 		cfg.Reparti = []config.Department{{ID: "r_1", Nome: "Magazzino", Sezioni: []string{}}, {ID: "r_2", Nome: "Officina", Sezioni: []string{}}}
 		for i := range cfg.Globali.Dispositivi {
@@ -105,6 +132,9 @@ func TestSafetyMap(t *testing.T) {
 	}
 	if m := manifestOf(t, h, c); m["safety"] != nil {
 		t.Fatal("planimetria di un altro reparto")
+	}
+	if r := h.do(c, "POST", "/api/safety/reports", map[string]any{"mappa": mapID, "x": 0.5, "y": 0.5, "categoria": "ostacolo"}); r.code != 400 {
+		t.Fatal("accettata segnalazione su planimetria di un altro reparto")
 	}
 	if r := M("PUT", "/api/maint/safety/maps/"+mapID, map[string]any{"nome": "Magazzino", "reparti": []string{"r_manca"}}); r.code != 400 {
 		t.Fatal(string(r.raw))

@@ -238,6 +238,7 @@ totem lo riprende alla sync successiva. `version` resta quella globale del serve
 | `eventi[].tipo` | `infortunio`, `medicazione`, `quasi` (quasi incidente), `danno` (danno a cose). |
 | `eventi[].data` | AAAA-MM-GG, non nel futuro. Massimo 5000 eventi. |
 | `eventi[].nota` | Facoltativa, massimo 200 caratteri. Solo manutenzione ed esportazione CSV: **non va mai nel manifest**. |
+| `segnalazioni` | Facoltativo, massimo 200. Segnalazioni anonime dal totem (`scivolamento`, `ostacolo`, `protezione`, `quasi`) in attesa di verifica: **non vanno mai nel manifest** finché non vengono approvate come eventi. |
 
 Nel manifest di ogni dispositivo, se ha almeno una planimetria visibile:
 

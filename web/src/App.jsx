@@ -18,6 +18,7 @@ import { DeviceControl } from './screens/DeviceControl.jsx';
 import { Uploads } from './screens/Uploads.jsx';
 import { SafetyMap } from './screens/SafetyMap.jsx';
 import { SafetyAdmin } from './screens/SafetyAdmin.jsx';
+import { QrLabels } from './screens/QrLabels.jsx';
 import { Intercom, PhoneHome } from './screens/Intercom.jsx';
 import { IntercomAdmin } from './screens/IntercomAdmin.jsx';
 import { CallOverlay } from './intercom/CallOverlay.jsx';
@@ -25,9 +26,9 @@ import { PttBar } from './intercom/PttBar.jsx';
 import { startIntercom, stopIntercom } from './intercom/client.js';
 import { Departments, Contacts, Notices, ScreensaverSettings, Monitoring } from './screens/Extras.jsx';
 
-const SCREENS = { home: Home, search: Search, section: Section, reader: Reader, status: Status, pin: Pin, maint: Maint, form: MaintForm, changePin: ChangePin, wizard: Wizard, devices: Devices, pairStation: PairStation, problems: Problems, uploads: Uploads, safety: SafetyMap, safetyAdmin: SafetyAdmin, emergencyAdmin: EmergencyAdmin, kioskDevice: DeviceControl, intercom: Intercom, intercomAdmin: IntercomAdmin,
+const SCREENS = { home: Home, search: Search, section: Section, reader: Reader, status: Status, pin: Pin, maint: Maint, form: MaintForm, changePin: ChangePin, wizard: Wizard, devices: Devices, pairStation: PairStation, problems: Problems, uploads: Uploads, safety: SafetyMap, safetyAdmin: SafetyAdmin, qrLabels: QrLabels, emergencyAdmin: EmergencyAdmin, kioskDevice: DeviceControl, intercom: Intercom, intercomAdmin: IntercomAdmin,
   departments: Departments, contacts: Contacts, notices: Notices, screensaverSettings: ScreensaverSettings, monitoring: Monitoring };
-const MAINT_ONLY = new Set(['maint', 'form', 'changePin', 'devices', 'pairStation', 'problems', 'uploads', 'safetyAdmin', 'emergencyAdmin', 'kioskDevice', 'intercomAdmin', 'departments', 'contacts', 'notices', 'screensaverSettings', 'monitoring']);
+const MAINT_ONLY = new Set(['maint', 'form', 'changePin', 'devices', 'pairStation', 'problems', 'uploads', 'safetyAdmin', 'qrLabels', 'emergencyAdmin', 'kioskDevice', 'intercomAdmin', 'departments', 'contacts', 'notices', 'screensaverSettings', 'monitoring']);
 
 export function App() {
   const s = useStore(app);

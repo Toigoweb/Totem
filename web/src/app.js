@@ -6,6 +6,7 @@ import { createSyncManager, requestPersistence, detectPlatform } from './sync/ma
 import { api } from './api.js';
 import { daysSince } from './format.js';
 import { wantCall } from './intercom/client.js';
+import { decodeQrInput, openQrTarget } from './kiosk/scanner.js';
 
 export const APP_VERSION = typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : 'dev';
 export const PLATFORM = detectPlatform();
@@ -26,6 +27,7 @@ export const app = createStore({
   history: [],
   sections: [],
   docs: [],
+  sdsBySha: {},
   extras: { department: null, contacts: [], notices: [], screensaver: null, safety: null, intercom: null },
   settings: {},
   meta: { lastSuccess: null, lastError: null, syncLog: [] },
@@ -81,17 +83,23 @@ export function back() {
 // Dati locali
 
 export async function reloadData() {
-  const [sections, settings, lastSuccess, lastError, syncLog, docs, extras] = await Promise.all([
+  const [sections, settings, lastSuccess, lastError, syncLog, docs, extras, sdsList] = await Promise.all([
     db.getMeta('sections'), db.getMeta('settings'), db.getMeta('lastSuccess'), db.getMeta('lastError'), db.getMeta('syncLog'),
-    visibleDocuments(db), db.getMeta('extras'),
+    visibleDocuments(db), db.getMeta('extras'), db.allSds(),
   ]);
   app.set({
     sections: (sections || []).slice().sort((a, b) => a.order - b.order),
     settings: settings || {},
     docs,
+    sdsBySha: Object.fromEntries((sdsList || []).map((x) => [x.sha256, x])),
     extras: { department: null, contacts: [], notices: [], screensaver: null, safety: null, intercom: null, ...(extras || {}) },
     meta: { lastSuccess: lastSuccess || null, lastError: lastError || null, syncLog: syncLog || [] },
   });
+}
+
+export function setSdsRecord(rec) {
+  if (!rec || !rec.sha256) return;
+  app.set((s) => ({ sdsBySha: { ...s.sdsBySha, [rec.sha256]: rec } }));
 }
 
 export function setToast(text, ms = 4000) {
@@ -190,7 +198,12 @@ export async function startSync() {
     if (st.lastError && st.lastError.code === 'device') app.set({ deviceError: true });
     else if (st.lastResult && !st.running) app.set({ deviceError: false });
     // a fine sync (o durante, quando arriva il manifest) si rileggono i dati locali
-    if (wasRunning && !st.running) reloadData();
+    if (wasRunning && !st.running) {
+      reloadData();
+      if (st.lastResult && st.lastResult.sdsDone) {
+        st.lastResult.sdsDone.then(() => reloadData()).catch(() => {});
+      }
+    }
     if (st.running && st.progress && st.progress.phase === 'download' && st.progress.done === 0) reloadData();
     wasRunning = st.running;
   });
@@ -243,10 +256,15 @@ function openFromUrl() {
   const q = new URLSearchParams(location.search);
   const code = q.get('abbina');
   const callId = q.get('chiamata');
-  if (!code && !callId) return;
+  const openCode = q.get('apri');
+  if (!code && !callId && !openCode) return;
   history.replaceState(null, '', '/');
   if (code && !app.get().paired) go('wizard', { code: code.slice(0, 12) });
   if (callId) wantCall(callId, q.get('rispondi') === '1');
+  if (openCode && app.get().paired) {
+    const target = decodeQrInput(openCode);
+    if (target) openQrTarget(target, app.get(), go, setToast);
+  }
 }
 
 export async function markPaired(role = 'totem') {

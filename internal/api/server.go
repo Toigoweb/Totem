@@ -130,6 +130,7 @@ func (s *Server) Handler() http.Handler {
 	m.Handle("GET /manifest.json", s.device(http.HandlerFunc(s.manifest)))
 	m.Handle("GET /api/files/{sha}", s.device(http.HandlerFunc(s.file)))
 	m.Handle("GET /api/maps/{sha}", s.device(http.HandlerFunc(s.mapImage)))
+	m.Handle("POST /api/safety/reports", s.device(http.HandlerFunc(s.postSafetyReport)))
 	m.Handle("POST /api/heartbeat", s.device(http.HandlerFunc(s.heartbeat)))
 	m.Handle("GET /api/status", s.device(http.HandlerFunc(s.status)))
 	m.Handle("POST /api/scan", s.device(http.HandlerFunc(s.scanNow)))
@@ -200,6 +201,8 @@ func (s *Server) Handler() http.Handler {
 	m.Handle("POST /api/maint/safety/events", s.maintOnly(http.HandlerFunc(s.putSafetyEvent)))
 	m.Handle("PUT /api/maint/safety/events/{id}", s.maintOnly(http.HandlerFunc(s.putSafetyEvent)))
 	m.Handle("DELETE /api/maint/safety/events/{id}", s.maintOnly(http.HandlerFunc(s.deleteSafetyEvent)))
+	m.Handle("POST /api/maint/safety/reports/{id}/approve", s.maintOnly(http.HandlerFunc(s.approveSafetyReport)))
+	m.Handle("DELETE /api/maint/safety/reports/{id}", s.maintOnly(http.HandlerFunc(s.deleteSafetyReport)))
 
 	// interfono (404 finché è spento, globalmente o per il dispositivo)
 	m.Handle("GET /api/intercom/events", s.intercomDevice(s.intercomEvents))

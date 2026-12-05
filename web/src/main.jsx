@@ -2,11 +2,12 @@ import { render } from 'preact';
 import './fonts.css';
 import './styles.css';
 import { App } from './App.jsx';
-import { init } from './app.js';
+import { app, go, init, setToast } from './app.js';
 import { installErrorHandlers } from './kiosk/errors.js';
 import { installIdle } from './kiosk/idle.js';
 import { installUpdates } from './kiosk/updates.js';
 import { installEmergency } from './kiosk/emergency.js';
+import { installBarcodeScanner } from './kiosk/scanner.js';
 import { Insecure, missingSecureFeatures } from './screens/Insecure.jsx';
 
 if (missingSecureFeatures()) {
@@ -19,5 +20,6 @@ if (missingSecureFeatures()) {
     installEmergency();
     installIdle();
     installUpdates();
+    installBarcodeScanner({ getState: app.get, navigate: go, notify: setToast });
   });
 }

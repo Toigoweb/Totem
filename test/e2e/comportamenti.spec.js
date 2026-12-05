@@ -22,15 +22,22 @@ test('fascia emergenza: con un solo documento il pulsante lo apre direttamente',
   await expect(page.getByTestId('page-of')).toContainText('Pagina 1 di 3');
 });
 
-test('lettura SDS: accesso rapido, sezioni e cambio pagina', async ({ page, totem }) => {
+test('lettura SDS: accesso rapido, sezioni, pericoli GHS e ricerca nel PDF', async ({ page, totem }) => {
   await ready(page, totem);
   await openDoc(page, 'Schede di sicurezza', 'Acetone');
+  await expect(page.getByTestId('sds-hazards')).toContainText('PERICOLO');
+  await expect(page.getByTestId('sds-hcodes')).toContainText('H225');
+  await expect(page.getByTestId('ppe-guanti')).toBeVisible();
   await page.getByRole('button', { name: 'ANTINCENDIO', exact: true }).click();
   await expect(page.getByTestId('page-of')).toContainText('Pagina 2 di 6');
   await page.getByRole('button', { name: '8 DPI' }).click();
   await expect(page.getByTestId('page-of')).toContainText('Pagina 3 di 6');
   await page.getByRole('button', { name: 'Pagina successiva' }).click();
   await expect(page.getByTestId('page-of')).toContainText('Pagina 4 di 6');
+  await page.getByTestId('pdf-find-open').click();
+  await page.getByTestId('pdf-find-input').fill('guanti');
+  await expect(page.getByTestId('pdf-find-count')).toContainText('1 / 1');
+  await expect(page.getByTestId('page-of')).toContainText('Pagina 3 di 6');
   await page.getByRole('button', { name: 'Ingrandisci' }).click();
   await expect(page.getByTestId('viewer')).toHaveAttribute('data-zoom', '1.25');
   await page.getByRole('button', { name: 'Adatta' }).click();
@@ -45,6 +52,15 @@ test('ricerca locale con risultati raggruppati e nessun risultato', async ({ pag
   await expect(page.getByTestId('search').locator('mark')).toHaveText(/evacu/i);
   await page.getByTestId('search-input').fill('inesistente xyz');
   await expect(page.getByText('Nessun documento trovato')).toBeVisible();
+  // tastiera a schermo per i kiosk touch
+  await page.getByTestId('kb-toggle').click();
+  await expect(page.getByTestId('touch-keyboard')).toBeVisible();
+  await page.getByTestId('tk-clear').click();
+  for (const k of ['a', 'c', 'e', 't']) await page.getByTestId(`tk-${k}`).click();
+  await expect(page.getByTestId('search-input')).toHaveValue('acet');
+  await expect(page.getByTestId('result')).toHaveCount(1);
+  await page.getByTestId('tk-hide').click();
+  await expect(page.getByTestId('touch-keyboard')).toHaveCount(0);
   await page.getByRole('button', { name: 'Chiudi' }).click();
   await expect(page.getByTestId('home')).toBeVisible();
 });
@@ -183,4 +199,25 @@ test('A+: 100%, 125%, 150% e ricordata', async ({ page, totem }) => {
   await expect.poll(scale).toBe('150');
   await page.getByTestId('scale').click();
   await expect.poll(scale).toBe('100');
+});
+
+test('etichette QR e apertura istantanea con lettore USB sul totem', async ({ page, totem }) => {
+  await ready(page, totem);
+  await page.getByTestId('pill').click();
+  await page.getByTestId('maint-open').click();
+  await typePin(page, PIN);
+  await page.getByTestId('open-qr-labels').click();
+  await expect(page.getByTestId('qr-admin')).toBeVisible();
+  await page.getByTestId('qr-option').filter({ hasText: 'Acetone' }).locator('input').check();
+  await expect(page.getByTestId('qr-card')).toHaveCount(1);
+  await page.getByTestId('back').click();
+  await page.getByTestId('maint-exit').click();
+  await expect(page.getByTestId('home')).toBeVisible();
+
+  // simulazione pistola barcode USB in Home
+  const token = 'TQ' + Buffer.from('d:sds/Solventi/SDS_Acetone_rev3.pdf', 'utf8').toString('hex');
+  await page.keyboard.type(token);
+  await page.keyboard.press('Enter');
+  await expect(page.getByTestId('reader')).toBeVisible();
+  await expect(page.locator('.topbar h1')).toContainText('Acetone');
 });

@@ -1,7 +1,7 @@
 // Visualizzatore pdf.js: pagine in colonna adattate alla larghezza, scorrimento verticale,
 // zoom con pulsanti, Ctrl+rotella e pinch, trascinamento con il mouse, swipe orizzontale
 // per cambiare pagina. Si disegnano solo le pagine vicine a quelle visibili.
-import { useEffect, useImperativeHandle, useLayoutEffect, useRef, useState } from 'preact/hooks';
+import { useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { loadPdfjs, PDF_OPTIONS } from './pdfjs.js';
 
 const MIN_ZOOM = 0.5;
@@ -11,7 +11,50 @@ const MAX_CANVAS_PIXELS = 16e6;
 
 const clampZoom = (z) => Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, z));
 
-export function PdfViewer({ data, onLoad, onPage, onError, loadingText, apiRef }) {
+function normSearch(s) {
+  return String(s || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+}
+
+/**
+ * Trova tutte le occorrenze di query negli elementi testuali delle pagine (già normalizzati in coordinate 0..1).
+ * @param {Array<Array<{str: string, left: number, top: number, w: number, h: number}>>} pagesItems
+ * @param {string} query
+ */
+export function findTextMatches(pagesItems, query) {
+  const q = normSearch(query).trim();
+  if (!q || !pagesItems) return [];
+  const out = [];
+  for (let pIdx = 0; pIdx < pagesItems.length; pIdx++) {
+    const items = pagesItems[pIdx] || [];
+    let full = '';
+    const spans = [];
+    for (const it of items) {
+      const s = normSearch(it.str);
+      if (!s) continue;
+      if (full.length > 0) full += ' ';
+      const start = full.length;
+      full += s;
+      spans.push({ start, end: full.length, it });
+    }
+    let pos = full.indexOf(q);
+    while (pos >= 0) {
+      const end = pos + q.length;
+      const hit = spans.filter((sp) => sp.end > pos && sp.start < end).map((sp) => sp.it);
+      if (hit.length) {
+        out.push({
+          pageIndex: pIdx,
+          top: hit[0].top,
+          left: hit[0].left,
+          boxes: hit.map((b) => ({ left: b.left, top: b.top, w: b.w, h: b.h })),
+        });
+      }
+      pos = full.indexOf(q, pos + 1);
+    }
+  }
+  return out;
+}
+
+export function PdfViewer({ data, onLoad, onPage, onError, loadingText, apiRef, findQuery = '', activeMatch = 0, onMatches }) {
   const box = useRef(null);
   const inner = useRef(null);
   const docRef = useRef(null);
@@ -20,7 +63,9 @@ export function PdfViewer({ data, onLoad, onPage, onError, loadingText, apiRef }
   const rendered = useRef(new Map()); // indice → scala disegnata
   const tasks = useRef(new Map());
   const anchor = useRef(null); // posizione da mantenere dopo lo zoom
+  const textPagesRef = useRef(null); // cache testo e coordinate normalizzate per pagina
   const [sizes, setSizes] = useState(null); // [{w,h}] a scala 1
+  const [matches, setMatches] = useState([]);
   const [width, setWidth] = useState(0);
   const [zoom, setZoom] = useState(1);
   const [page, setPage] = useState(1);
@@ -49,6 +94,8 @@ export function PdfViewer({ data, onLoad, onPage, onError, loadingText, apiRef }
         }
         if (!alive) return;
         pagesRef.current = pages;
+        textPagesRef.current = null;
+        setMatches([]);
         setSizes(sz);
         onLoad && onLoad(doc.numPages);
       } catch (e) {
@@ -298,12 +345,83 @@ export function PdfViewer({ data, onLoad, onPage, onError, loadingText, apiRef }
     return () => el.removeEventListener('swipepage', h);
   });
 
+  // ---- ricerca testo nel documento (caricata solo quando serve) ----
+  useEffect(() => {
+    let alive = true;
+    const q = String(findQuery || '').trim();
+    if (!q || !sizes) {
+      setMatches([]);
+      onMatches && onMatches(0);
+      return;
+    }
+    (async () => {
+      if (!textPagesRef.current) {
+        const extracted = [];
+        for (const p of pagesRef.current) {
+          const vp = p.getViewport({ scale: 1 });
+          const tc = await p.getTextContent();
+          const items = [];
+          for (const it of tc.items) {
+            if (!it.str) continue;
+            const tr = it.transform || [1, 0, 0, 1, 0, 0];
+            const hPdf = Math.hypot(tr[2], tr[3]) || it.height || 12;
+            const wPdf = it.width || Math.max(8, it.str.length * hPdf * 0.5);
+            const [x1, y1, x2, y2] = vp.convertToViewportRectangle([tr[4], tr[5], tr[4] + wPdf, tr[5] + hPdf]);
+            items.push({
+              str: it.str,
+              left: Math.max(0, Math.min(x1, x2) / vp.width),
+              top: Math.max(0, Math.min(y1, y2) / vp.height),
+              w: Math.min(1, Math.max(0.01, Math.abs(x2 - x1) / vp.width)),
+              h: Math.min(1, Math.max(0.014, Math.abs(y2 - y1) / vp.height)),
+            });
+          }
+          extracted.push(items);
+        }
+        if (!alive) return;
+        textPagesRef.current = extracted;
+      }
+      const found = findTextMatches(textPagesRef.current, q);
+      if (!alive) return;
+      setMatches(found);
+      onMatches && onMatches(found.length);
+    })();
+    return () => {
+      alive = false;
+    };
+  }, [findQuery, sizes]);
+
+  useEffect(() => {
+    const el = box.current;
+    const m = matches[activeMatch];
+    if (!el || !sizes || !m) return;
+    let y = GAP;
+    for (let i = 0; i < m.pageIndex; i++) y += sizes[i].h * scale + GAP;
+    y += m.top * sizes[m.pageIndex].h * scale;
+    el.scrollTop = Math.max(0, y - el.clientHeight / 3);
+    setPage(m.pageIndex + 1);
+  }, [matches, activeMatch]);
+
+  const matchesByPage = useMemo(() => {
+    const byP = new Map();
+    matches.forEach((m, idx) => {
+      if (!byP.has(m.pageIndex)) byP.set(m.pageIndex, []);
+      byP.get(m.pageIndex).push({ m, active: idx === activeMatch });
+    });
+    return byP;
+  }, [matches, activeMatch]);
+
   return (
     <div class="vista" ref={box} onScroll={update} data-testid="viewer" data-page={page} data-zoom={zoom.toFixed(2)}>
       <div class="fogli" ref={inner}>
         {sizes && sizes.map((s, i) => (
           <div class="foglio" key={i} data-page={i + 1} style={{ width: `${Math.floor(s.w * scale)}px`, height: `${Math.floor(s.h * scale)}px` }}>
             <canvas ref={(c) => (canvases.current[i] = c)} />
+            {(matchesByPage.get(i) || []).flatMap(({ m, active }, mi) =>
+              m.boxes.map((b, bi) => (
+                <span key={`${mi}-${bi}`} class={`pdf-hl ${active ? 'att' : ''}`} data-testid={active && bi === 0 ? 'pdf-hl-active' : 'pdf-hl'}
+                  style={{ left: `${b.left * 100}%`, top: `${b.top * 100}%`, width: `${b.w * 100}%`, height: `${b.h * 100}%` }} />
+              )),
+            )}
           </div>
         ))}
       </div>

@@ -15,6 +15,7 @@ type Settings struct {
 	RevisionRegex   *regexp.Regexp
 	MaxPDFBytes     int64
 	SMBTimeout      time.Duration
+	BlobRetention   time.Duration
 	PinAttempts     int
 	PinLockout      time.Duration
 	MaintenanceIdle time.Duration
@@ -39,6 +40,7 @@ func DefaultSettings() Settings {
 		RevisionRegex:     regexp.MustCompile(DefaultRevisionRegex),
 		MaxPDFBytes:       200 << 20,
 		SMBTimeout:        2 * time.Minute,
+		BlobRetention:     60 * time.Minute,
 		PinAttempts:       5,
 		PinLockout:        5 * time.Minute,
 		MaintenanceIdle:   10 * time.Minute,
@@ -88,7 +90,7 @@ func ResolveSettings(over map[string]any) (Settings, []string) {
 	}
 	known := map[string]bool{}
 	for _, k := range []string{"intervalloScansione", "ritardoStabilita", "regexRevisione", "maxDimensionePDFMB", "timeoutSMB",
-		"tentativiPIN", "bloccoPIN", "scadenzaManutenzione", "intervalloSync", "intervalloHeartbeat", "giorniAvviso",
+		"conservazioneBlob", "tentativiPIN", "bloccoPIN", "scadenzaManutenzione", "intervalloSync", "intervalloHeartbeat", "giorniAvviso",
 		"giorniRecenti", "inattivitaMinuti", "finestraNotturna", "inattivitaAggiornamentoMinuti", "margineSpazioMB"} {
 		known[k] = true
 	}
@@ -100,6 +102,7 @@ func ResolveSettings(over map[string]any) (Settings, []string) {
 	dur("intervalloScansione", &s.ScanInterval, 10*time.Second)
 	dur("ritardoStabilita", &s.StabilityDelay, time.Second)
 	dur("timeoutSMB", &s.SMBTimeout, 5*time.Second)
+	dur("conservazioneBlob", &s.BlobRetention, 0)
 	dur("bloccoPIN", &s.PinLockout, time.Second)
 	dur("scadenzaManutenzione", &s.MaintenanceIdle, time.Minute)
 	dur("intervalloSync", &s.SyncInterval, 30*time.Second)

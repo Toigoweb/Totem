@@ -52,7 +52,16 @@ def main():
     if kind == "sds":
         pages, cur = [], [f"SCHEDA DI DATI DI SICUREZZA - {title}", "Conforme al Regolamento (CE) n. 1907/2006", ""]
         for n, name in enumerate(SDS, 1):
-            cur += [f"SEZIONE {n}: {name}", f"{n}.1 Testo di esempio della sezione {n}.", "Vedere anche la sezione 8 per i DPI.", ""]
+            extra = f"{n}.1 Testo di esempio della sezione {n}."
+            if n == 1:
+                extra = "1.1 Identificatore UFI: 7V40-P0H9-3004-K8M2"
+            elif n == 2:
+                extra = "2.2 Avvertenza: Pericolo. Indicazioni di pericolo: H225 H319."
+            elif n == 3:
+                extra = "3.2 Componenti: Numero CAS: 67-64-1."
+            elif n == 8:
+                extra = "8.2 DPI: indossare guanti protettivi (EN 374) e occhiali di sicurezza (EN 166)."
+            cur += [f"SEZIONE {n}: {name}", extra, "Vedere anche la sezione 8 per i DPI.", ""]
             if n % 3 == 0:
                 pages.append(cur)
                 cur = []

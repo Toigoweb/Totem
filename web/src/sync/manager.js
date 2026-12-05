@@ -2,6 +2,7 @@
 // Periodic Background Sync. Una sola sync alla volta; l'interfaccia non si blocca mai.
 
 import { runSync, recordFailure, SyncError } from './sync.js';
+import { flushPendingReports } from './reports.js';
 
 export function detectPlatform(ua = globalThis.navigator ? navigator.userAgent : '') {
   if (/Android/i.test(ua)) return 'android';
@@ -57,7 +58,8 @@ export function createSyncManager(o) {
           // chiede al server di riscandire le share; se non risponde si prosegue
           await doFetch('/api/scan', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}', credentials: 'same-origin' }).catch(() => {});
         }
-        const r = await run({ db, fetch: doFetch, caches: o.caches, estimate, analyze: o.analyze, now, onProgress: (p) => set({ progress: p }) });
+        const r = await run({ db, fetch: doFetch, caches: o.caches, estimate, analyze: o.analyze, backgroundSds: o.backgroundSds ?? true, now, onProgress: (p) => set({ progress: p }) });
+        await flushPendingReports(db, doFetch).catch(() => {});
         await loadSettings();
         set({ lastResult: r, lastError: null, online: true });
         return r;
@@ -89,6 +91,7 @@ export function createSyncManager(o) {
         ...(await extra().catch(() => ({}))),
       };
       await doFetch('/api/heartbeat', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body), credentials: 'same-origin' });
+      await flushPendingReports(db, doFetch).catch(() => {});
     } catch {
       // offline: si riprova al prossimo giro
     }

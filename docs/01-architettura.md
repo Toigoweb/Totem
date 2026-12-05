@@ -25,17 +25,17 @@
 
 ## Flusso dei dati
 
-1. **Scansione** (ogni 2 min di default). Per ogni sezione lo scanner elenca i PDF della
+1. **Scansione** (ogni 2 min di default, sezioni scandite in parallelo). Per ogni sezione lo scanner elenca i PDF della
    share. Un file entra solo dopo due scansioni consecutive con dimensione e data di
    modifica invariate. Lo SHA-256 si ricalcola solo se cambiano dimensione o data di
    modifica. Il file si legge **una sola volta**: mentre lo si copia nel blob temporaneo
    se ne calcola l'hash e si controllano intestazione `%PDF` e marcatore `%%EOF`.
    Se il controllo fallisce si tiene la versione precedente e si registra l'errore.
 2. **Pubblicazione.** Se l'insieme dei documenti è cambiato, il server scrive un nuovo
-   `manifest.json` (file temporaneo e poi rename) e incrementa `version`. Solo dopo
-   elimina i blob che non sono più referenziati né dal nuovo manifest né dal precedente.
-   Il precedente resta in vita per un ciclo, così un totem che sta scaricando con il
-   vecchio manifest non resta a metà.
+   `manifest.json` (file temporaneo e poi rename) e incrementa `version`. I blob usciti dal
+   manifest restano comunque conservati e servibili per una finestra di grazia (60 min di
+   default, più il manifest precedente), così un totem che sta scaricando su rete lenta non
+   riceve errori `404` anche se avvengono più modifiche ravvicinate.
 3. **Sync del totem** (ogni 5 min, all'evento `online` e con "Aggiorna ora"). La PWA
    scarica il manifest e lo confronta con l'indice locale. Scarica nella Cache Storage
    solo i PDF nuovi o cambiati, verifica lo SHA-256 e poi aggiorna l'indice in
@@ -123,6 +123,7 @@
 | `inattivitaAggiornamentoMinuti` | `15` | PWA |
 | `margineSpazioMB` | `50` | PWA |
 | `maxDimensionePDFMB` | `200` | server |
+| `conservazioneBlob` | `1h` | server |
 | `tentativiPIN` / `bloccoPIN` | `5` / `5m` | server |
 | `scadenzaManutenzione` | `10m` | server |
 

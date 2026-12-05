@@ -33,6 +33,7 @@ import (
 const (
 	MaxMaps       = 10
 	MaxEvents     = 5000
+	MaxReports    = 200
 	MaxImageBytes = 15 << 20
 	MaxImageSide  = 10000
 	MaxNote       = 200
@@ -48,6 +49,16 @@ const (
 )
 
 var Types = []string{TypeInjury, TypeFirstAid, TypeNearMiss, TypeDamage}
+
+// Categorie di segnalazione rapida dal totem (anonime, verificate prima di entrare nella mappa).
+const (
+	CatSlip     = "scivolamento"
+	CatObstacle = "ostacolo"
+	CatGuard    = "protezione"
+	CatNearMiss = "quasi"
+)
+
+var ReportCategories = []string{CatSlip, CatObstacle, CatGuard, CatNearMiss}
 
 // Map è una planimetria.
 type Map struct {
@@ -73,11 +84,27 @@ type Event struct {
 	Nota  string  `json:"nota,omitempty"`
 }
 
+// Report è una segnalazione anonima inviata da un totem, in attesa di verifica in manutenzione.
+// Non va mai nel manifest finché non viene approvata come Event.
+type Report struct {
+	ID        string    `json:"id"`
+	ClientID  string    `json:"clientId,omitempty"` // evita duplicati ai ritentativi della coda offline
+	Mappa     string    `json:"mappa"`
+	X         float64   `json:"x"`
+	Y         float64   `json:"y"`
+	Data      string    `json:"data"` // AAAA-MM-GG
+	Categoria string    `json:"categoria"`
+	Nota      string    `json:"nota,omitempty"`
+	Reparto   string    `json:"reparto,omitempty"`
+	Ricevuta  time.Time `json:"ricevuta"`
+}
+
 // Data è il contenuto di safety.json.
 type Data struct {
-	SchemaVersion int     `json:"schemaVersion"`
-	Mappe         []Map   `json:"mappe"`
-	Eventi        []Event `json:"eventi"`
+	SchemaVersion int      `json:"schemaVersion"`
+	Mappe         []Map    `json:"mappe"`
+	Eventi        []Event  `json:"eventi"`
+	Segnalazioni  []Report `json:"segnalazioni,omitempty"`
 	// Inizio: data da cui la registrazione degli eventi è completa. Serve al contatore
 	// dei giorni senza infortuni (senza, il contatore non compare).
 	Inizio string `json:"inizio,omitempty"`
@@ -117,6 +144,9 @@ func Open(dataDir string) (*Store, error) {
 	}
 	if d.Eventi == nil {
 		d.Eventi = []Event{}
+	}
+	if d.Segnalazioni == nil {
+		d.Segnalazioni = []Report{}
 	}
 	st.d = &d
 	return st, nil
@@ -250,6 +280,13 @@ func (st *Store) DeleteMap(id string) error {
 			}
 		}
 		d.Eventi = ev
+		rep := d.Segnalazioni[:0]
+		for _, r := range d.Segnalazioni {
+			if r.Mappa != id {
+				rep = append(rep, r)
+			}
+		}
+		d.Segnalazioni = rep
 		return nil
 	})
 	if err == nil {
@@ -407,4 +444,146 @@ func (d Data) SortedEvents() []Event {
 	ev := append([]Event{}, d.Eventi...)
 	sort.SliceStable(ev, func(i, j int) bool { return ev[i].Data > ev[j].Data })
 	return ev
+}
+
+// SortedReports: segnalazioni dalla più recente alla più vecchia.
+func (d Data) SortedReports() []Report {
+	rp := append([]Report{}, d.Segnalazioni...)
+	sort.SliceStable(rp, func(i, j int) bool { return rp[i].Ricevuta.After(rp[j].Ricevuta) })
+	return rp
+}
+
+func validCategory(c string) bool {
+	for _, x := range ReportCategories {
+		if x == c {
+			return true
+		}
+	}
+	return false
+}
+
+// AddReport registra una segnalazione anonima proveniente da un totem.
+// Se ClientID coincide con una segnalazione già presente, restituisce quella senza duplicarla.
+func (st *Store) AddReport(r Report) (Report, error) {
+	r.Nota = strings.TrimSpace(r.Nota)
+	r.ClientID = strings.TrimSpace(r.ClientID)
+	if len(r.ClientID) > 64 {
+		r.ClientID = r.ClientID[:64]
+	}
+	now := st.Now().UTC()
+	if r.Data == "" {
+		r.Data = st.Now().Format("2006-01-02")
+	}
+	switch {
+	case r.X < 0 || r.X > 1 || r.Y < 0 || r.Y > 1 || r.X != r.X || r.Y != r.Y:
+		return r, verr("posizione", "fuori dalla planimetria")
+	case !validCategory(r.Categoria):
+		return r, verr("categoria", "categoria non valida")
+	case utf8.RuneCountInString(r.Nota) > MaxNote:
+		return r, verr("nota", fmt.Sprintf("massimo %d caratteri", MaxNote))
+	}
+	if err := st.checkDate("data", r.Data); err != nil {
+		return r, err
+	}
+	var out Report
+	err := st.update(func(d *Data) error {
+		found := false
+		for _, m := range d.Mappe {
+			found = found || m.ID == r.Mappa
+		}
+		if !found {
+			return verr("mappa", "planimetria inesistente")
+		}
+		if r.ClientID != "" {
+			for _, ex := range d.Segnalazioni {
+				if ex.ClientID == r.ClientID {
+					out = ex
+					return nil
+				}
+			}
+		}
+		if len(d.Segnalazioni) >= MaxReports {
+			return verr("segnalazioni", fmt.Sprintf("massimo %d segnalazioni in attesa", MaxReports))
+		}
+		r.ID = auth.NewID("sg")
+		r.Ricevuta = now
+		d.Segnalazioni = append(d.Segnalazioni, r)
+		out = r
+		return nil
+	})
+	return out, err
+}
+
+// ApproveReport converte atomicamente una segnalazione verificata in un evento sulla mappa.
+func (st *Store) ApproveReport(id string, ev Event) (Event, error) {
+	ev.Nota = strings.TrimSpace(ev.Nota)
+	if ev.Tipo != "" && !validType(ev.Tipo) {
+		return ev, verr("tipo", "tipo non valido")
+	}
+	if utf8.RuneCountInString(ev.Nota) > MaxNote {
+		return ev, verr("nota", fmt.Sprintf("massimo %d caratteri", MaxNote))
+	}
+	if ev.Data != "" {
+		if err := st.checkDate("data", ev.Data); err != nil {
+			return ev, err
+		}
+	}
+	var created Event
+	err := st.update(func(d *Data) error {
+		idx := -1
+		for i, r := range d.Segnalazioni {
+			if r.ID == id {
+				idx = i
+				break
+			}
+		}
+		if idx < 0 {
+			return ErrNotFound
+		}
+		if len(d.Eventi) >= MaxEvents {
+			return verr("eventi", fmt.Sprintf("massimo %d eventi", MaxEvents))
+		}
+		rep := d.Segnalazioni[idx]
+		tipo := ev.Tipo
+		if tipo == "" {
+			tipo = TypeNearMiss
+			if rep.Categoria == CatGuard {
+				tipo = TypeDamage
+			}
+		}
+		data := ev.Data
+		if data == "" {
+			data = rep.Data
+		}
+		nota := ev.Nota
+		if nota == "" {
+			nota = rep.Nota
+		}
+		created = Event{
+			ID:    auth.NewID("e"),
+			Mappa: rep.Mappa,
+			X:     rep.X,
+			Y:     rep.Y,
+			Data:  data,
+			Tipo:  tipo,
+			Nota:  nota,
+		}
+		d.Eventi = append(d.Eventi, created)
+		d.Segnalazioni = append(d.Segnalazioni[:idx], d.Segnalazioni[idx+1:]...)
+		return nil
+	})
+	return created, err
+}
+
+// DeleteReport scarta una segnalazione senza aggiungerla alla mappa.
+func (st *Store) DeleteReport(id string) error {
+	return st.update(func(d *Data) error {
+		for i, r := range d.Segnalazioni {
+			if r.ID == id {
+				d.Segnalazioni = append(d.Segnalazioni[:i], d.Segnalazioni[i+1:]...)
+				return nil
+			}
+		}
+		return ErrNotFound
+	})
 }

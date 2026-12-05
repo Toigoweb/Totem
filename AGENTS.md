@@ -37,13 +37,17 @@ verifica e li pubblica, il totem li conserva **offline** e li mostra anche senza
 - **Sezioni** (massimo 8) con icona, ordine, flag emergenza; origine dei PDF per sezione:
   cartella **SMB**, **OneDrive/SharePoint** (Microsoft Graph, app Entra ID), **WebDAV**,
   **caricamento diretto** dall'area manutenzione.
-- **Scanner**: polling, stabilità su due scansioni, controllo `%PDF`/`%%EOF`, archivio per
-  SHA-256 in `/data/blobs`, manifest versionato, documenti scartati.
-- **Totem**: Home con fascia EMERGENZA, ricerca (MiniSearch), elenco per sezione con chip
-  per sottocartella, lettore PDF con accesso rapido alle 16 sezioni SDS, "aggiornati di
-  recente", pillola di stato, schermata Stato, testo più grande, inattività → Home.
-- **Sync offline**: incrementale, verifica SHA-256, commit atomico in IndexedDB, controllo
-  dello spazio, heartbeat. Aggiornamenti dell'app solo di notte e in inattività.
+- **Scanner**: polling (sezioni in parallelo), stabilità su due scansioni, controllo
+  `%PDF`/`%%EOF`, archivio per SHA-256 in `/data/blobs` con finestra di conservazione
+  dei blob sostituiti, manifest versionato, documenti scartati.
+- **Totem**: Home con fascia EMERGENZA, ricerca (MiniSearch anche su CAS, UFI, frasi H e
+  pericoli GHS) con tastiera touch virtuale integrata, elenco per sezione con chip per
+  sottocartella e pericolo GHS, lettore PDF con accesso rapido alle 16 sezioni SDS,
+  riquadro pericoli/DPI, ricerca testo nel PDF, apertura rapida da lettore QR USB,
+  "aggiornati di recente", pillola di stato, schermata Stato, testo più grande, inattività → Home.
+- **Sync offline**: incrementale con download paralleli, verifica SHA-256, commit atomico
+  immediato in IndexedDB e analisi SDS in background, controllo dello spazio, heartbeat.
+  Aggiornamenti dell'app solo di notte e in inattività.
 - **Sicurezza**: procedura guidata con codice di setup monouso (nei log), PIN di
   manutenzione argon2id con blocco, token del dispositivo in cookie HttpOnly Secure
   SameSite=Strict, password delle sorgenti cifrate AES-GCM (chiave in `/secrets/key`).
@@ -52,7 +56,10 @@ verifica e li pubblica, il totem li conserva **offline** e li mostra anche senza
 - **Numeri utili**, **avvisi** con date, **salvaschermo** (con schermo nero notturno).
 - **Monitoraggio**: `GET /api/monitor` con token (200/503, JSON o testo), `totem stato`.
 - **Mappa incidenti**: planimetrie, eventi (infortunio, medicazione, quasi incidente,
-  danno), mappa di calore sul totem, giorni senza infortuni, export CSV.
+  danno), segnalazione anonima di pericoli dal totem (con coda offline e verifica in
+  manutenzione), mappa di calore sul totem, giorni senza infortuni, export CSV.
+- **Etichette QR**: generazione e stampa da manutenzione per singoli documenti o
+  sezioni/sottocartelle, apribili sul totem con lettore QR USB o link su dispositivo abbinato.
 - **Pagina in HTTP**: aperta senza HTTPS spiega che serve l'indirizzo di NPM.
 - **Emergenza**: evacuazione o avviso urgente a tutto schermo su tutti i dispositivi, da
   manutenzione, API con token o `totem emergenza avvia`; resta anche offline.
@@ -165,13 +172,13 @@ Nelle sessioni cloud di Claude Code usate finora:
 
 ## 9. Idee proposte e non ancora sviluppate
 
-1. Segnalazione di pericoli e quasi incidenti dal totem (anonima, da verificare in
-   manutenzione prima di entrare nella mappa).
+1. ~~Segnalazione di pericoli e quasi incidenti dal totem~~ fatta (anonima con coda offline,
+   verificata in manutenzione prima di entrare nella mappa).
 2. ~~Modalità emergenza~~ fatta (v1.2): resta da valutare un ingresso a contatto pulito
    della centrale antincendio tramite un modulo di rete (relè/IO) che chiami l'API.
-3. Pittogrammi GHS (frasi H) e DPI estratti dalle SDS, ricerca per pericolo.
-4. Codici QR da stampare per armadi, macchine e reparti (apertura del documento da
-   telefono abbinato, fase 2).
+3. ~~Pittogrammi GHS (frasi H) e DPI estratti dalle SDS, ricerca per pericolo~~ fatta.
+4. ~~Codici QR da stampare per armadi, macchine e reparti~~ fatta (etichette QR in
+   manutenzione e supporto lettore QR USB sul totem; apertura da telefono pronta per fase 2).
 5. Scadenzario della sicurezza (estintori, verifiche, prove di evacuazione) con avvisi
    nella pagina di monitoraggio.
 

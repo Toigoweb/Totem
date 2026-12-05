@@ -128,11 +128,84 @@ func safetyErr(w http.ResponseWriter, err error) {
 func (s *Server) getSafety(w http.ResponseWriter, r *http.Request) {
 	d := s.o.Safety.Get()
 	writeJSON(w, http.StatusOK, map[string]any{
-		"mappe":  d.Mappe,
-		"eventi": d.SortedEvents(),
-		"inizio": d.Inizio,
-		"limiti": map[string]any{"mappe": safety.MaxMaps, "eventi": safety.MaxEvents, "byte": safety.MaxImageBytes, "nota": safety.MaxNote},
+		"mappe":        d.Mappe,
+		"eventi":       d.SortedEvents(),
+		"segnalazioni": d.SortedReports(),
+		"inizio":       d.Inizio,
+		"limiti":       map[string]any{"mappe": safety.MaxMaps, "eventi": safety.MaxEvents, "segnalazioni": safety.MaxReports, "byte": safety.MaxImageBytes, "nota": safety.MaxNote},
 	})
+}
+
+// postSafetyReport riceve una segnalazione anonima di pericolo/quasi incidente da un totem.
+func (s *Server) postSafetyReport(w http.ResponseWriter, r *http.Request) {
+	if s.o.Safety == nil {
+		jsonErr(w, http.StatusNotFound, "not_found")
+		return
+	}
+	dev := deviceFrom(r)
+	if dev.Ruolo == RolePhone {
+		jsonErr(w, http.StatusForbidden, "forbidden")
+		return
+	}
+	var req struct {
+		ClientID  string  `json:"clientId"`
+		Mappa     string  `json:"mappa"`
+		X         float64 `json:"x"`
+		Y         float64 `json:"y"`
+		Data      string  `json:"data"`
+		Categoria string  `json:"categoria"`
+		Nota      string  `json:"nota"`
+	}
+	if !readJSON(w, r, &req) {
+		return
+	}
+	cfg := s.o.Config.Get()
+	maps := s.o.Safety.Get().MapsFor(dev.Reparto, dev.Ruolo != RoleTotem, knownDepartments(cfg))
+	allowed := false
+	for _, m := range maps {
+		if m.ID == req.Mappa {
+			allowed = true
+			break
+		}
+	}
+	if !allowed {
+		validationResponse(w, &config.ValidationError{Field: "mappa", Msg: "planimetria non disponibile per questo reparto"})
+		return
+	}
+	out, err := s.o.Safety.AddReport(safety.Report{
+		ClientID:  req.ClientID,
+		Mappa:     req.Mappa,
+		X:         req.X,
+		Y:         req.Y,
+		Data:      req.Data,
+		Categoria: req.Categoria,
+		Nota:      req.Nota,
+		Reparto:   dev.Reparto,
+	})
+	if err != nil {
+		safetyErr(w, err)
+		return
+	}
+	s.o.Logger.Info("segnalazione sicurezza ricevuta", "id", out.ID, "categoria", out.Categoria, "mappa", out.Mappa)
+	writeJSON(w, http.StatusCreated, map[string]any{"id": out.ID, "ok": true})
+}
+
+func (s *Server) approveSafetyReport(w http.ResponseWriter, r *http.Request) {
+	var ev safety.Event
+	if !readJSON(w, r, &ev) {
+		return
+	}
+	out, err := s.o.Safety.ApproveReport(r.PathValue("id"), ev)
+	if err != nil {
+		safetyErr(w, err)
+		return
+	}
+	s.o.Logger.Info("segnalazione approvata", "segnalazione", r.PathValue("id"), "evento", out.ID)
+	writeJSON(w, http.StatusCreated, out)
+}
+
+func (s *Server) deleteSafetyReport(w http.ResponseWriter, r *http.Request) {
+	safetyErr(w, s.o.Safety.DeleteReport(r.PathValue("id")))
 }
 
 // addSafetyMap riceve l'immagine come corpo (image/png o image/jpeg), il nome in ?nome=.

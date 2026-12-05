@@ -50,6 +50,7 @@ type monitorReport struct {
 	Sections        []monitorSection `json:"sections"`
 	Totems          []monitorDevice  `json:"totems"`
 	Discarded       int              `json:"discardedDocuments"`
+	PendingReports  int              `json:"pendingReports,omitempty"`
 	Tablets         []kiosk.Issue    `json:"tablets"`
 	PCs             []kiosk.Issue    `json:"pcs"`
 	Emergency       *emergencyOut    `json:"emergency,omitempty"`
@@ -135,6 +136,12 @@ func (s *Server) monitorReport() monitorReport {
 	rep.Discarded = len(s.o.Scanner.Problems())
 	if rep.Discarded > 0 {
 		rep.Warnings = append(rep.Warnings, fmt.Sprintf("%d documenti scartati", rep.Discarded))
+	}
+	if s.o.Safety != nil {
+		if n := len(s.o.Safety.Get().Segnalazioni); n > 0 {
+			rep.PendingReports = n
+			rep.Warnings = append(rep.Warnings, fmt.Sprintf("%d segnalazioni di sicurezza da verificare", n))
+		}
 	}
 	return rep
 }

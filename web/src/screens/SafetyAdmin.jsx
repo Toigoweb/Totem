@@ -34,6 +34,7 @@ async function sendRaw(path, file) {
 
 function EventDialog({ ev, onClose, onSaved }) {
   const isNew = !ev.id;
+  const isApproval = !!ev.reportId;
   const [f, setF] = useState({ data: ev.data || localDay(), tipo: ev.tipo || '', nota: ev.nota || '' });
   const [err, setErr] = useState(null);
   const [busy, setBusy] = useState(false);
@@ -47,10 +48,13 @@ function EventDialog({ ev, onClose, onSaved }) {
     setErr(null);
     try {
       const body = { mappa: ev.mappa, x: ev.x, y: ev.y, data: f.data, tipo: f.tipo, nota: f.nota };
-      const r = isNew ? await maintApi('/api/maint/safety/events', { method: 'POST', body })
-        : await maintApi(`/api/maint/safety/events/${ev.id}`, { method: 'PUT', body });
+      const r = isApproval
+        ? await maintApi(`/api/maint/safety/reports/${ev.reportId}/approve`, { method: 'POST', body })
+        : isNew
+          ? await maintApi('/api/maint/safety/events', { method: 'POST', body })
+          : await maintApi(`/api/maint/safety/events/${ev.id}`, { method: 'PUT', body });
       if (r.ok) {
-        onSaved();
+        onSaved(isApproval ? S.reportApproved : S.saved2);
         return;
       }
       setErr(S.evErr[r.data.field] || S.evErr.io);
@@ -62,7 +66,7 @@ function EventDialog({ ev, onClose, onSaved }) {
   const del = async () => {
     try {
       const r = await maintApi(`/api/maint/safety/events/${ev.id}`, { method: 'DELETE' });
-      if (r.ok) onSaved();
+      if (r.ok) onSaved(S.saved2);
       else setErr(S.evErr.io);
     } catch {
       setErr(S.maintOffline);
@@ -229,8 +233,22 @@ export function SafetyAdmin() {
 
   const map = data && data.mappe.find((m) => m.id === sel);
   const evs = data && map ? data.eventi.filter((e) => e.mappa === map.id) : [];
+  const reports = (data && data.segnalazioni) || [];
+  const mapName = Object.fromEntries(((data && data.mappe) || []).map((m) => [m.id, m.nome]));
   const deptName = Object.fromEntries(depts.map((d) => [d.id, d.nome]));
   const markers = evs.map((e) => ({ ...e, date: e.data, type: e.tipo }));
+
+  const discardReport = async (id) => {
+    try {
+      const r = await maintApi(`/api/maint/safety/reports/${id}`, { method: 'DELETE' });
+      if (r.ok) {
+        setToast(S.reportDiscarded);
+        load();
+      }
+    } catch {
+      setErr(S.maintOffline);
+    }
+  };
 
   return (
     <div class="screen" data-testid="safety-admin">
@@ -241,6 +259,43 @@ export function SafetyAdmin() {
         <div class="banner info"><Icon name="info" /><div>{S.safetyNotRegister}</div></div>
         {!data ? <p>{S.maintLoading}</p> : (
           <>
+            {reports.length > 0 && (
+              <div class="rep-admin" data-testid="pending-reports">
+                <h2 class="blocco-tit">{S.pendingReportsTitle(reports.length)}</h2>
+                <p class="piccolo">{S.pendingReportsHelp}</p>
+                <div class="lista">
+                  {reports.map((r) => (
+                    <div class="sez-riga" key={r.id} data-testid="report-row">
+                      <Icon name="avviso" />
+                      <div style={{ minWidth: 0 }}>
+                        <div class="n">
+                          {S.reportCats[r.categoria] || r.categoria}
+                          <small>· {mapName[r.mappa] || r.mappa} · {r.data.split('-').reverse().join('/')}{r.reparto && deptName[r.reparto] ? ` · ${deptName[r.reparto]}` : ''}</small>
+                        </div>
+                        {r.nota && <div class="p">{r.nota}</div>}
+                      </div>
+                      <div class="b">
+                        <button type="button" class="btn primario" data-testid="report-approve" onClick={() => {
+                          setSel(r.mappa);
+                          setEv({
+                            reportId: r.id,
+                            mappa: r.mappa,
+                            x: r.x,
+                            y: r.y,
+                            data: r.data,
+                            tipo: r.categoria === 'protezione' ? 'danno' : 'quasi',
+                            nota: r.nota || S.reportCats[r.categoria] || '',
+                          });
+                        }}><Icon name="spunta" />{S.reportApprove}</button>
+                        <button type="button" class="btn" data-testid="report-discard" onClick={() => discardReport(r.id)}>
+                          <Icon name="cestino" />{S.reportDiscard}
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
             <h2 class="blocco-tit">{S.mapsTitle}</h2>
             {data.mappe.map((m) => (
               <div class="sez-riga" key={m.id} data-testid="map-row">
@@ -347,7 +402,7 @@ export function SafetyAdmin() {
           </>
         )}
       </div>
-      {ev && <EventDialog ev={ev} onClose={() => setEv(null)} onSaved={() => { setEv(null); setToast(S.saved2); changed(); }} />}
+      {ev && <EventDialog ev={ev} onClose={() => setEv(null)} onSaved={(msg) => { setEv(null); setToast(msg || S.saved2); changed(); }} />}
       {confirmMap && (
         <div class="velo">
           <div class="dialogo" role="dialog" aria-modal="true" aria-labelledby="dlg-mp">

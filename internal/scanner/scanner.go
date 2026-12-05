@@ -70,10 +70,17 @@ type state struct {
 	Candidates map[string]stamp          `json:"candidates"`
 	Rejected   map[string]rejected       `json:"rejected"`
 	Status     map[string]*SectionStatus `json:"status"`
+	Retained   map[string]time.Time      `json:"retained,omitempty"` // SHA → scadenza conservazione
 }
 
 func newState() *state {
-	return &state{Entries: map[string]*Entry{}, Candidates: map[string]stamp{}, Rejected: map[string]rejected{}, Status: map[string]*SectionStatus{}}
+	return &state{
+		Entries:    map[string]*Entry{},
+		Candidates: map[string]stamp{},
+		Rejected:   map[string]rejected{},
+		Status:     map[string]*SectionStatus{},
+		Retained:   map[string]time.Time{},
+	}
 }
 
 type Options struct {
@@ -101,6 +108,7 @@ type Scanner struct {
 	mu       sync.RWMutex // protegge i campi pubblicati qui sotto
 	current  *Manifest
 	prev     *Manifest
+	retained map[string]time.Time
 	body     []byte
 	etag     string
 	status   map[string]SectionStatus
@@ -122,7 +130,7 @@ func New(o Options) (*Scanner, error) {
 	if err != nil {
 		return nil, err
 	}
-	s := &Scanner{o: o, blobs: blobs, kick: make(chan struct{}, 1), status: map[string]SectionStatus{}}
+	s := &Scanner{o: o, blobs: blobs, kick: make(chan struct{}, 1), status: map[string]SectionStatus{}, retained: map[string]time.Time{}}
 	s.current = readManifest(s.manifestPath())
 	s.prev = readManifest(s.manifestPath() + ".prev")
 	s.st = newState()
@@ -153,6 +161,9 @@ func New(o Options) (*Scanner, error) {
 	for id, st := range s.st.Status {
 		s.status[id] = *st
 	}
+	for sha, exp := range s.st.Retained {
+		s.retained[sha] = exp
+	}
 	s.problems = s.buildProblems()
 	return s, nil
 }
@@ -169,6 +180,9 @@ func (st *state) fill() {
 	}
 	if st.Status == nil {
 		st.Status = map[string]*SectionStatus{}
+	}
+	if st.Retained == nil {
+		st.Retained = map[string]time.Time{}
 	}
 }
 
@@ -221,43 +235,114 @@ func (s *Scanner) Run(ctx context.Context) {
 	}
 }
 
-// ScanOnce esegue una scansione completa e pubblica il manifest se è cambiato.
-// Restituisce true se restano file in attesa di stabilità.
+const maxParallelScans = 4
+
+type sectionWork struct {
+	sec        config.Section
+	entries    map[string]*Entry
+	candidates map[string]stamp
+	rejected   map[string]rejected
+	status     SectionStatus
+	added      int
+	updated    int
+	removed    int
+	errors     int
+	details    []synclog.Detail
+	pending    bool
+}
+
+// ScanOnce esegue una scansione completa (in parallelo tra le sezioni) e pubblica il
+// manifest se è cambiato. Restituisce true se restano file in attesa di stabilità.
 func (s *Scanner) ScanOnce(ctx context.Context) (pending bool) {
 	s.scanMu.Lock()
 	defer s.scanMu.Unlock()
 	now := s.o.Now().UTC()
 	cfg := s.o.Config.Get()
 	res := synclog.Entry{At: now}
-	inCfg := map[string]bool{}
-	for _, sec := range cfg.Sezioni {
+	inCfg := make(map[string]bool, len(cfg.Sezioni))
+
+	works := make([]sectionWork, len(cfg.Sezioni))
+	for i, sec := range cfg.Sezioni {
 		inCfg[sec.ID] = true
-		if s.scanSection(ctx, sec, now, &res) {
-			pending = true
+		w := sectionWork{
+			sec:        sec,
+			entries:    map[string]*Entry{},
+			candidates: map[string]stamp{},
+			rejected:   map[string]rejected{},
 		}
+		if st := s.st.Status[sec.ID]; st != nil {
+			w.status = *st
+		}
+		prefix := sec.ID + "/"
+		for id, e := range s.st.Entries {
+			if e.Section == sec.ID {
+				cp := *e
+				w.entries[id] = &cp
+			}
+		}
+		for id, c := range s.st.Candidates {
+			if len(id) > len(prefix) && id[:len(prefix)] == prefix {
+				w.candidates[id] = c
+			}
+		}
+		for id, r := range s.st.Rejected {
+			if len(id) > len(prefix) && id[:len(prefix)] == prefix {
+				w.rejected[id] = r
+			}
+		}
+		works[i] = w
 	}
+
+	sem := make(chan struct{}, maxParallelScans)
+	var wg sync.WaitGroup
+	for i := range works {
+		wg.Add(1)
+		go func(w *sectionWork) {
+			defer wg.Done()
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-ctx.Done():
+				return
+			}
+			s.scanSection(ctx, w, now)
+		}(&works[i])
+	}
+	wg.Wait()
+
 	// sezioni eliminate: i loro documenti escono dal manifest
-	for id, e := range s.st.Entries {
+	for _, e := range s.st.Entries {
 		if !inCfg[e.Section] {
-			delete(s.st.Entries, id)
 			res.Removed++
 		}
 	}
-	for id := range s.st.Status {
-		if !inCfg[id] {
-			delete(s.st.Status, id)
+	s.st.Entries = map[string]*Entry{}
+	s.st.Candidates = map[string]stamp{}
+	s.st.Rejected = map[string]rejected{}
+	s.st.Status = map[string]*SectionStatus{}
+	for i := range works {
+		w := &works[i]
+		if w.pending {
+			pending = true
 		}
-	}
-	for id := range s.st.Candidates {
-		if !inCfg[sectionOf(id)] {
-			delete(s.st.Candidates, id)
+		st := w.status
+		s.st.Status[w.sec.ID] = &st
+		for id, e := range w.entries {
+			s.st.Entries[id] = e
 		}
-	}
-	for id := range s.st.Rejected {
-		if !inCfg[sectionOf(id)] {
-			delete(s.st.Rejected, id)
+		for id, c := range w.candidates {
+			s.st.Candidates[id] = c
 		}
+		for id, r := range w.rejected {
+			s.st.Rejected[id] = r
+		}
+		res.Added += w.added
+		res.Updated += w.updated
+		res.Removed += w.removed
+		res.Errors += w.errors
+		res.Details = append(res.Details, w.details...)
 	}
+
 	s.publish(cfg, now)
 	if err := s.saveState(); err != nil {
 		s.o.Logger.Error("salvataggio index.json", "err", err)
@@ -326,17 +411,14 @@ func connLevel(code string) bool {
 	return code == smbsrc.ErrUnreachable || code == smbsrc.ErrTimeout || code == smbsrc.ErrAuth
 }
 
-func (s *Scanner) scanSection(ctx context.Context, sec config.Section, now time.Time, res *synclog.Entry) (pending bool) {
-	stt := s.st.Status[sec.ID]
-	if stt == nil {
-		stt = &SectionStatus{}
-		s.st.Status[sec.ID] = stt
-	}
+func (s *Scanner) scanSection(ctx context.Context, w *sectionWork, now time.Time) {
+	sec := w.sec
+	stt := &w.status
 	fail := func(code string, err error) {
 		// un errore che si ripete uguale non si conta a ogni scansione
 		if stt.OK || stt.Error != code || stt.At.IsZero() {
-			res.Errors++
-			res.Details = append(res.Details, synclog.Detail{Section: sec.ID, Code: code})
+			w.errors++
+			w.details = append(w.details, synclog.Detail{Section: sec.ID, Code: code})
 			s.o.Logger.Warn("sezione non leggibile", "sezione", sec.ID, "nome", sec.Nome, "codice", code, "err", errString(err))
 		}
 		if stt.OK || stt.Since == nil {
@@ -348,21 +430,21 @@ func (s *Scanner) scanSection(ctx context.Context, sec config.Section, now time.
 	t, err := s.target(sec)
 	if err != nil {
 		fail(ErrCodeNoPassword, err)
-		return false
+		return
 	}
 	lctx, cancel := context.WithTimeout(ctx, s.o.Settings.SMBTimeout)
 	src, err := s.o.Connect(lctx, t)
 	if err != nil {
 		cancel()
 		fail(smbsrc.Code(err), err)
-		return false
+		return
 	}
 	defer src.Close()
 	files, err := src.List(lctx)
 	cancel()
 	if err != nil {
 		fail(smbsrc.Code(err), err)
-		return false
+		return
 	}
 	listed := map[string]bool{}
 	nPending := 0
@@ -370,26 +452,26 @@ func (s *Scanner) scanSection(ctx context.Context, sec config.Section, now time.
 		id := sec.ID + "/" + f.Path
 		listed[id] = true
 		cur := stamp{f.Size, f.ModTime}
-		e := s.st.Entries[id]
+		e := w.entries[id]
 		same := e != nil && cur.eq(stamp{e.Size, e.MTime})
 		if same && s.blobs.Has(e.SHA256) {
-			delete(s.st.Candidates, id)
-			delete(s.st.Rejected, id)
+			delete(w.candidates, id)
+			delete(w.rejected, id)
 			continue
 		}
-		if r, ok := s.st.Rejected[id]; ok && r.stamp.eq(cur) {
+		if r, ok := w.rejected[id]; ok && r.stamp.eq(cur) {
 			continue // già scartato: si tiene la versione precedente
 		}
 		if !same {
 			// PDF in scrittura: si accetta solo se è invariato per due scansioni consecutive
-			if c, ok := s.st.Candidates[id]; !ok || !c.eq(cur) {
-				s.st.Candidates[id] = cur
+			if c, ok := w.candidates[id]; !ok || !c.eq(cur) {
+				w.candidates[id] = cur
 				nPending++
 				continue
 			}
 		}
 		sha, err := s.fetch(ctx, src, f)
-		delete(s.st.Candidates, id)
+		delete(w.candidates, id)
 		if err != nil {
 			code := ingestCode(err)
 			switch {
@@ -397,55 +479,55 @@ func (s *Scanner) scanSection(ctx context.Context, sec config.Section, now time.
 				nPending++
 				continue
 			case code == ErrCodeCorrupt || code == ErrCodeTooLarge:
-				s.st.Rejected[id] = rejected{cur, code, now}
-				res.Errors++
-				res.Details = append(res.Details, synclog.Detail{Section: sec.ID, Path: f.Path, Code: code, Msg: err.Error()})
+				w.rejected[id] = rejected{cur, code, now}
+				w.errors++
+				w.details = append(w.details, synclog.Detail{Section: sec.ID, Path: f.Path, Code: code, Msg: err.Error()})
 				s.o.Logger.Warn("PDF scartato, resta la versione precedente", "sezione", sec.ID, "file", f.Path, "codice", code, "err", err.Error())
 				continue
 			case connLevel(code):
 				// la share è caduta durante la lettura: niente rimozioni in questo giro
-				s.st.Candidates[id] = cur
+				w.candidates[id] = cur
 				fail(code, err)
-				return true
+				w.pending = true
+				return
 			default:
-				s.st.Candidates[id] = cur // si riprova alla prossima scansione
+				w.candidates[id] = cur // si riprova alla prossima scansione
 				nPending++
-				res.Errors++
-				res.Details = append(res.Details, synclog.Detail{Section: sec.ID, Path: f.Path, Code: code})
+				w.errors++
+				w.details = append(w.details, synclog.Detail{Section: sec.ID, Path: f.Path, Code: code})
 				continue
 			}
 		}
-		delete(s.st.Rejected, id)
+		delete(w.rejected, id)
 		if e == nil {
-			s.st.Entries[id] = &Entry{Section: sec.ID, Path: f.Path, Size: f.Size, MTime: f.ModTime, SHA256: sha, FirstSeen: now, Updated: now}
-			res.Added++
+			w.entries[id] = &Entry{Section: sec.ID, Path: f.Path, Size: f.Size, MTime: f.ModTime, SHA256: sha, FirstSeen: now, Updated: now}
+			w.added++
 			continue
 		}
 		if e.SHA256 != sha {
 			e.Updated = now
-			res.Updated++
+			w.updated++
 		}
 		e.SHA256, e.Size, e.MTime = sha, f.Size, f.ModTime
 	}
-	prefix := sec.ID + "/"
-	for id, e := range s.st.Entries {
-		if e.Section == sec.ID && !listed[id] {
-			delete(s.st.Entries, id)
-			res.Removed++
+	for id := range w.entries {
+		if !listed[id] {
+			delete(w.entries, id)
+			w.removed++
 		}
 	}
-	for id := range s.st.Candidates {
-		if len(id) > len(prefix) && id[:len(prefix)] == prefix && !listed[id] {
-			delete(s.st.Candidates, id)
+	for id := range w.candidates {
+		if !listed[id] {
+			delete(w.candidates, id)
 		}
 	}
-	for id := range s.st.Rejected {
-		if len(id) > len(prefix) && id[:len(prefix)] == prefix && !listed[id] {
-			delete(s.st.Rejected, id)
+	for id := range w.rejected {
+		if !listed[id] {
+			delete(w.rejected, id)
 		}
 	}
 	stt.OK, stt.Error, stt.Since, stt.At, stt.Pending = true, "", nil, now, nPending
-	return nPending > 0
+	w.pending = nPending > 0
 }
 
 func (s *Scanner) fetch(ctx context.Context, src smbsrc.Source, f smbsrc.File) (string, error) {
@@ -482,11 +564,12 @@ func errString(err error) string {
 }
 
 // publish ricostruisce il manifest; se l'hash è cambiato lo scrive (tmp + rename),
-// poi elimina i blob non più referenziati né dal nuovo né dal precedente manifest.
+// poi conserva per BlobRetention i blob appena sostituiti ed elimina quelli scaduti.
 func (s *Scanner) publish(cfg *config.Config, now time.Time) {
 	secs, docs := buildContent(cfg, s.st.Entries, s.blobs.Has, s.o.Settings)
 	h := contentHash(secs, docs)
 	if h == s.st.Hash && s.current != nil {
+		s.gcExpired(now)
 		return
 	}
 	m := &Manifest{
@@ -504,17 +587,75 @@ func (s *Scanner) publish(cfg *config.Config, now time.Time) {
 		return
 	}
 	s.st.Version, s.st.Hash = m.Version, h
-	s.mu.Lock()
-	s.prev = old
-	keep := m.Refs()
-	for k := range s.prev.Refs() {
-		keep[k] = true
+
+	curRefs := m.Refs()
+	for k := range curRefs {
+		delete(s.st.Retained, k)
 	}
-	s.mu.Unlock()
+	if old != nil && s.o.Settings.BlobRetention > 0 {
+		exp := now.Add(s.o.Settings.BlobRetention)
+		for k := range old.Refs() {
+			if !curRefs[k] {
+				s.st.Retained[k] = exp
+			}
+		}
+	}
+	keep := s.syncRetained(now, m, old)
 	if n := s.blobs.GC(keep); n > 0 {
 		s.o.Logger.Info("blob eliminati", "n", n)
 	}
 	s.o.Logger.Info("manifest pubblicato", "versione", m.Version, "documenti", len(docs))
+}
+
+func (s *Scanner) syncRetained(now time.Time, cur, prev *Manifest) map[string]bool {
+	for k, exp := range s.st.Retained {
+		if !now.Before(exp) {
+			delete(s.st.Retained, k)
+		}
+	}
+	retCopy := make(map[string]time.Time, len(s.st.Retained))
+	for k, exp := range s.st.Retained {
+		retCopy[k] = exp
+	}
+	keep := cur.Refs()
+	for k := range prev.Refs() {
+		keep[k] = true
+	}
+	for k := range retCopy {
+		keep[k] = true
+	}
+	s.mu.Lock()
+	s.prev = prev
+	s.retained = retCopy
+	s.mu.Unlock()
+	return keep
+}
+
+// gcExpired libera i blob la cui finestra di conservazione è scaduta anche quando
+// il manifest non subisce nuove modifiche.
+func (s *Scanner) gcExpired(now time.Time) {
+	expired := false
+	for _, exp := range s.st.Retained {
+		if !now.Before(exp) {
+			expired = true
+			break
+		}
+	}
+	s.mu.RLock()
+	cur, prev := s.current, s.prev
+	s.mu.RUnlock()
+	prevExpired := prev != nil && cur != nil && s.o.Settings.BlobRetention > 0 && !now.Before(cur.GeneratedAt.Add(s.o.Settings.BlobRetention))
+	if !expired && !prevExpired {
+		return
+	}
+	if prevExpired {
+		prev = nil
+		_ = os.Remove(s.manifestPath() + ".prev")
+	}
+	keep := s.syncRetained(now, cur, prev)
+	if n := s.blobs.GC(keep); n > 0 {
+		s.o.Logger.Info("blob eliminati", "n", n)
+	}
 }
 
 func (s *Scanner) writeManifest(m *Manifest) error {
@@ -590,14 +731,16 @@ func (s *Scanner) Status() (map[string]SectionStatus, time.Time) {
 	return out, s.lastScan
 }
 
-// BlobPath restituisce il percorso di un blob referenziato dal manifest corrente o dal
-// precedente. Uno SHA qualsiasi, anche se presente su disco, non basta.
+// BlobPath restituisce il percorso di un blob referenziato dal manifest corrente, dal
+// precedente o ancora nella finestra di conservazione. Uno SHA qualsiasi non basta.
 func (s *Scanner) BlobPath(sha string) (string, bool) {
 	if !ValidSHA(sha) {
 		return "", false
 	}
+	now := s.o.Now().UTC()
 	s.mu.RLock()
-	ok := s.current.Refs()[sha] || s.prev.Refs()[sha]
+	exp, ret := s.retained[sha]
+	ok := s.current.Refs()[sha] || s.prev.Refs()[sha] || (ret && now.Before(exp))
 	s.mu.RUnlock()
 	if !ok || !s.blobs.Has(sha) {
 		return "", false

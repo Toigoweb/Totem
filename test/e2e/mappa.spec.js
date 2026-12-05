@@ -139,10 +139,32 @@ test('mappa incidenti: dalla manutenzione al totem, anche offline', async ({ pag
   for (const t of ['infortunio', 'medicazione', 'quasi']) await counts.locator(`[data-type="${t}"]`).click();
   await expect(page.getByTestId('map-view').getByTestId('marker')).toHaveCount(1);
 
-  // offline: planimetria e dati dalla cache
+  // offline: planimetria e dati dalla cache, più invio segnalazione in coda locale
   await context.setOffline(true);
   await page.reload();
   await page.getByTestId('safety-open').click();
   await expect.poll(() => page.locator('[data-testid="map-view"] img').evaluate((i) => i.complete && i.naturalWidth)).toBe(600);
   await expect.poll(heat).toBeGreaterThan(100);
+  await page.getByTestId('report-open').click();
+  await expect(page.getByTestId('report-pick-banner')).toBeVisible();
+  const mbox = await page.getByTestId('map-view').boundingBox();
+  await page.mouse.click(mbox.x + mbox.width * 0.6, mbox.y + mbox.height * 0.5);
+  await expect(page.getByTestId('report-dialog')).toBeVisible();
+  await page.getByTestId('report-cat-scivolamento').click();
+  await page.getByTestId('report-note').fill('Olio vicino muletto');
+  await page.getByTestId('report-submit').click();
+  await expect(page.getByTestId('toast')).toContainText('salvata sul totem');
+
+  // ritorno online: la coda si svuota e in manutenzione si approva la segnalazione
+  await context.setOffline(false);
+  await page.getByTestId('back').click();
+  await syncNow(page);
+  await openMaint(page);
+  await page.getByTestId('open-safety-admin').click();
+  await expect(page.getByTestId('pending-reports')).toBeVisible();
+  await expect(page.getByTestId('report-row')).toContainText('Olio vicino muletto');
+  await page.getByTestId('report-approve').click();
+  await page.getByTestId('event-save').click();
+  await expect(page.getByTestId('pending-reports')).toHaveCount(0);
+  await expect(page.getByTestId('event-row')).toHaveCount(4);
 });
